@@ -1,11 +1,20 @@
 package main
 
 import (
+	"context"
+	"log"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/telegram"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"log"
-	"net/http"
-	"time"
 )
 
 // post represents data about a blog post.
@@ -67,7 +76,38 @@ func main() {
 	router.GET("/posts/:id", getPostByID)
 	router.POST("/posts", addPost)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	setupTelegram(ctx, router)
+
 	if err := router.Run("localhost:8080"); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// setupTelegram mounts /telegram routes when TELEGRAM_APP_ID and
+// TELEGRAM_APP_HASH are set (get them at https://my.telegram.org).
+func setupTelegram(ctx context.Context, router *gin.Engine) {
+	appHash := os.Getenv("TELEGRAM_APP_HASH")
+	appID, err := strconv.Atoi(os.Getenv("TELEGRAM_APP_ID"))
+	if err != nil || appHash == "" {
+		log.Println("telegram disabled: set TELEGRAM_APP_ID and TELEGRAM_APP_HASH to enable it")
+		return
+	}
+	sessionPath := os.Getenv("TELEGRAM_SESSION_PATH")
+	if sessionPath == "" {
+		sessionPath = "telegram.session.json"
+	}
+	apiToken := os.Getenv("TELEGRAM_API_TOKEN")
+	if apiToken == "" {
+		log.Println("warning: TELEGRAM_API_TOKEN is not set; anyone who can reach this server can read and send your Telegram messages")
+	}
+
+	svc := telegram.New(telegram.Config{AppID: appID, AppHash: appHash, SessionPath: sessionPath}, slog.Default())
+	go func() {
+		if err := svc.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("telegram client stopped: %v", err)
+		}
+	}()
+	svc.RegisterRoutes(router, apiToken)
 }

@@ -20,3 +20,6 @@
 
 #env files
 .env
+# Telegram auth key: grants full access to the account
+telegram.session.json
+*.session.json
