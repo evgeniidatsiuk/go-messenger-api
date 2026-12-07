@@ -213,6 +213,97 @@ paths:
         '502': { $ref: '#/components/responses/Upstream' }
         '503': { $ref: '#/components/responses/NotReady' }
 
+  /telegram/dialogs/{peer}/messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Peer'
+      - $ref: '#/components/parameters/MessageID'
+    patch:
+      tags: [Telegram messages]
+      summary: Edit a message
+      description: Replaces the text of one of your own messages. Editing to the same text succeeds. Subscribers get `message.edited`.
+      operationId: telegramEditMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 4096 }
+            example: { text: 'hello, fixed typo' }
+      responses:
+        '204': { description: Edited. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+    delete:
+      tags: [Telegram messages]
+      summary: Delete a message
+      description: |
+        Deletes a message in this chat, yours or theirs. The message must
+        belong to `peer`; otherwise 404. Subscribers get `message.deleted`.
+      operationId: telegramDeleteMessage
+      parameters:
+        - name: for_everyone
+          in: query
+          schema: { type: boolean, default: false }
+          description: Also delete it for the other person.
+      responses:
+        '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/dialogs/{peer}/messages/{id}/reaction:
+    parameters:
+      - $ref: '#/components/parameters/Peer'
+      - $ref: '#/components/parameters/MessageID'
+    put:
+      tags: [Telegram messages]
+      summary: React to a message
+      description: Sets your reaction, replacing a previous one. Some emoji need Telegram Premium, and the other person may restrict which reactions are allowed. Subscribers get `message.reaction`.
+      operationId: telegramSetReaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji: { type: string, maxLength: 32 }
+            example: { emoji: 👍 }
+      responses:
+        '204': { description: Reaction set. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: This reaction is not available here.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+    delete:
+      tags: [Telegram messages]
+      summary: Remove your reaction
+      operationId: telegramRemoveReaction
+      responses:
+        '204': { description: Reaction removed. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
   /telegram/webhooks:
     post:
       tags: [Telegram webhooks]
@@ -300,19 +391,58 @@ webhooks:
         events are dropped and counted. Deduplicate on `id`.
       operationId: onTelegramMessageNew
       security: []
-      parameters:
-        - { name: X-Webhook-Id, in: header, required: true, schema: { type: string, format: uuid }, description: Event ID; equals the body `id`. }
-        - { name: X-Webhook-Timestamp, in: header, required: true, schema: { type: string, example: '1765101600' }, description: Unix seconds when this attempt was signed. }
-        - { name: X-Webhook-Signature, in: header, required: true, schema: { type: string, example: 'sha256=5d41402abc4b2a76b9719d911017c592…' } }
-      requestBody:
+      parameters: &webhookHeaders
+        - $ref: '#/components/parameters/WebhookId'
+        - $ref: '#/components/parameters/WebhookTimestamp'
+        - $ref: '#/components/parameters/WebhookSignature'
+      requestBody: &webhookBody
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/Event' }
-      responses:
+      responses: &webhookResponses
         '2XX': { description: Accepted. Any 2xx counts as delivered. }
         '4XX': { description: Not retried (except 408 and 429). }
         '5XX': { description: Retried. }
+  message.edited:
+    post:
+      tags: [Telegram webhooks]
+      summary: Message edited
+      description: The text or media of a message changed, from either side or through this API. Carries the full message with `edited_at`. Signed and delivered like `message.new`.
+      operationId: onTelegramMessageEdited
+      security: []
+      parameters: *webhookHeaders
+      requestBody: *webhookBody
+      responses: *webhookResponses
+  message.reaction:
+    post:
+      tags: [Telegram webhooks]
+      summary: Reactions changed
+      description: |
+        Someone added, changed or removed a reaction. `reaction.reactions` is
+        the full list after the change (empty when the last one was removed);
+        `message` is included when the update carried it.
+      operationId: onTelegramMessageReaction
+      security: []
+      parameters: *webhookHeaders
+      requestBody: *webhookBody
+      responses: *webhookResponses
+  message.deleted:
+    post:
+      tags: [Telegram webhooks]
+      summary: Messages deleted
+      description: |
+        Messages were deleted, from either side or through this API.
+        Telegram reports deletions by message ID only; the server traces them
+        to their chat through an in-memory cache of the last 10,000 messages
+        it has seen. IDs it cannot trace (older messages, or messages from
+        basic groups, which share the ID space) are sent to all-chats
+        subscribers only, without `peer`.
+      operationId: onTelegramMessageDeleted
+      security: []
+      parameters: *webhookHeaders
+      requestBody: *webhookBody
+      responses: *webhookResponses
 
 components:
   securitySchemes:
@@ -337,6 +467,18 @@ components:
         id: { value: '123456789' }
         username: { value: '@durov' }
         phone: { value: '+380501234567' }
+    MessageID:
+      name: id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+      description: Message ID, from history or a webhook event.
+    WebhookId:
+      { name: X-Webhook-Id, in: header, required: true, schema: { type: string, format: uuid }, description: Event ID; equals the body `id`. }
+    WebhookTimestamp:
+      { name: X-Webhook-Timestamp, in: header, required: true, schema: { type: string, example: '1765101600' }, description: Unix seconds when this attempt was signed. }
+    WebhookSignature:
+      { name: X-Webhook-Signature, in: header, required: true, schema: { type: string, example: 'sha256=5d41402abc4b2a76b9719d911017c592…' } }
     Limit:
       name: limit
       in: query
@@ -348,6 +490,9 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Unauthorized:
       description: Missing or invalid API token, or Telegram is not logged in.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Forbidden:
+      description: Telegram does not allow this, e.g. editing someone else's message or one too old to edit.
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     NotFound:
       description: Peer, subscription or resource not found.
@@ -402,6 +547,18 @@ components:
         text: { type: string, description: 'Text, or the caption of media; empty for media without a caption.' }
         date: { type: string, format: date-time }
         media: { $ref: '#/components/schemas/Media' }
+        edited_at: { type: string, format: date-time, description: When the message was last edited. }
+        reactions:
+          type: array
+          items: { $ref: '#/components/schemas/Reaction' }
+
+    Reaction:
+      type: object
+      required: [emoji, count]
+      properties:
+        emoji: { type: string, description: 'The emoji, `custom:<document id>` for a custom emoji, or `paid`.' }
+        count: { type: integer }
+        mine: { type: boolean, description: Chosen by this account. }
 
     Media:
       type: object
@@ -441,13 +598,26 @@ components:
 
     Event:
       type: object
-      required: [id, type, subscription_id, peer, message]
+      required: [id, type, subscription_id]
       properties:
-        id: { type: string, format: uuid, description: Same for every subscriber of one message. }
-        type: { type: string, const: message.new }
+        id: { type: string, format: uuid, description: Same for every subscriber of one event. }
+        type: { type: string, enum: [message.new, message.edited, message.reaction, message.deleted] }
         subscription_id: { type: string, format: uuid }
-        peer: { $ref: '#/components/schemas/User' }
-        message: { $ref: '#/components/schemas/Message' }
+        peer: { $ref: '#/components/schemas/User', description: 'The other side of the chat. Absent only for deletions the server could not trace.' }
+        message: { $ref: '#/components/schemas/Message', description: 'message.new and message.edited; message.reaction when known.' }
+        reaction:
+          type: object
+          description: message.reaction only.
+          required: [message_id, reactions]
+          properties:
+            message_id: { type: integer }
+            reactions:
+              type: array
+              items: { $ref: '#/components/schemas/Reaction' }
+        message_ids:
+          type: array
+          items: { type: integer }
+          description: message.deleted only.
       example:
         id: 6f1c2a9e-3b1d-4c55-9a51-0d7f3e2b8c11
         type: message.new

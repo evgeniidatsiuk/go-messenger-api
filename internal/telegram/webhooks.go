@@ -43,11 +43,14 @@ var (
 
 // Event is the JSON body POSTed to a webhook.
 type Event struct {
-	ID             string  `json:"id"` // same for every subscriber of one message; use it to deduplicate retries
-	Type           string  `json:"type"`
-	SubscriptionID string  `json:"subscription_id"`
-	Peer           *User   `json:"peer"` // the other side of the chat
-	Message        Message `json:"message"`
+	ID             string `json:"id"` // same for every subscriber of one message; use it to deduplicate retries
+	Type           string `json:"type"`
+	SubscriptionID string `json:"subscription_id"`
+	Peer           *User  `json:"peer,omitempty"` // the other side of the chat; absent for deletions of unknown messages
+
+	Message    *Message        `json:"message,omitempty"`     // message.new, message.edited, message.reaction (when known)
+	Reaction   *ReactionChange `json:"reaction,omitempty"`    // message.reaction
+	MessageIDs []int           `json:"message_ids,omitempty"` // message.deleted
 }
 
 // Subscription is a webhook registered for one peer, or for all private

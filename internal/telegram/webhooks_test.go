@@ -49,7 +49,7 @@ func TestHubDeliversSignedEvent(t *testing.T) {
 	if sub.Secret == "" {
 		t.Fatal("secret not returned on create")
 	}
-	h.Publish(42, Event{Type: EventMessageNew, Peer: &User{ID: 42}, Message: Message{ID: 7, Text: "hi"}})
+	h.Publish(42, Event{Type: EventMessageNew, Peer: &User{ID: 42}, Message: &Message{ID: 7, Text: "hi"}})
 
 	r, body := <-got, <-bodies
 	want := "sha256=" + Sign(sub.Secret, r.Header.Get("X-Webhook-Timestamp"), body)

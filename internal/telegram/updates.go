@@ -61,14 +61,13 @@ func (s *Service) onNewMessage(_ context.Context, e tg.Entities, u *tg.UpdateNew
 	if !ok {
 		return nil // MessageEmpty stands in for our own sends; Send publishes those
 	}
-	p, ok := m.PeerID.(*tg.PeerUser)
-	if !ok || p.UserID == serviceUserID {
+	peerID, ok := privatePeer(m.PeerID)
+	if !ok {
 		return nil // groups, channels and login codes are not forwarded
 	}
-	for _, usr := range e.Users {
-		s.rememberUser(usr)
-	}
-	s.hub.Publish(p.UserID, Event{Type: EventMessageNew, Peer: s.knownUser(p.UserID), Message: s.newMessage(m, p.UserID)})
+	s.rememberUsers(e)
+	msg := s.newMessage(m, peerID)
+	s.hub.Publish(peerID, Event{Type: EventMessageNew, Peer: s.knownUser(peerID), Message: &msg})
 	return nil
 }
 
@@ -82,7 +81,8 @@ func (s *Service) publishSent(peerID int64, u *tg.UpdateShortSentMessage, text s
 		msg.FromID = s.self.ID
 	}
 	s.mu.Unlock()
-	s.hub.Publish(peerID, Event{Type: EventMessageNew, Peer: s.knownUser(peerID), Message: msg})
+	s.msgs.put(msg.ID, msgInfo{peerID: peerID})
+	s.hub.Publish(peerID, Event{Type: EventMessageNew, Peer: s.knownUser(peerID), Message: &msg})
 }
 
 // Subscribe registers a webhook for peer (ID, @username or +phone), or for

@@ -95,6 +95,7 @@ type Service struct {
 
 	hub  *Hub
 	gaps *updates.Manager
+	msgs *msgCache // recent message ID → chat, for routing deletions
 
 	updMu   sync.Mutex
 	runCtx  context.Context // set by Run; updates live under it
@@ -123,13 +124,18 @@ func New(cfg Config, log *slog.Logger) *Service {
 		peers:     make(map[int64]knownPeer),
 		hub:       NewHub(log),
 		gaps:      gaps,
+		msgs:      newMsgCache(msgCacheSize),
 	}
 	dispatcher.OnNewMessage(s.onNewMessage)
+	dispatcher.OnEditMessage(s.onEditMessage)
+	dispatcher.OnDeleteMessages(s.onDeleteMessages)
+	dispatcher.OnMessageReactions(s.onMessageReactions)
 	s.client = telegram.NewClient(cfg.AppID, cfg.AppHash, telegram.Options{
 		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
 		UpdateHandler:  gaps,
-		// Feed updates returned by our own calls (e.g. sends) to the manager too.
-		Middlewares: []telegram.Middleware{hook.UpdateHook(gaps.Handle)},
+		// Feed updates returned by our own calls (sends, edits, reactions) to
+		// the manager too, and apply the pts of our own deletions.
+		Middlewares: []telegram.Middleware{hook.UpdateHook(gaps.Handle), hook.AffectedHook(gaps)},
 	})
 	return s
 }
@@ -359,6 +365,9 @@ type Message struct {
 	Text     string    `json:"text"` // caption, for media
 	Date     time.Time `json:"date"`
 	Media    *Media    `json:"media,omitempty"`
+
+	EditedAt  *time.Time `json:"edited_at,omitempty"`
+	Reactions []Reaction `json:"reactions,omitempty"`
 }
 
 func (s *Service) rememberUser(u *tg.User) {
@@ -386,15 +395,27 @@ func (s *Service) knownUser(id int64) *User {
 
 func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
 	out := Message{ID: m.ID, Outgoing: m.Out, Text: m.Message, Date: time.Unix(int64(m.Date), 0).UTC(), Media: newMedia(m.Media)}
-	switch {
-	case m.Out:
-		s.mu.Lock()
-		if s.self != nil {
-			out.FromID = s.self.ID
-		}
-		s.mu.Unlock()
-	default:
-		out.FromID = peerID
+	editDate, edited := m.GetEditDate()
+	if edited && !m.EditHide {
+		t := time.Unix(int64(editDate), 0).UTC()
+		out.EditedAt = &t
+	}
+	if r, ok := m.GetReactions(); ok {
+		out.Reactions = newReactions(r)
+	}
+	s.msgs.put(m.ID, msgInfo{peerID: peerID, content: contentHash(out), reactions: reactionsKey(out.Reactions)})
+	s.mu.Lock()
+	var selfID int64
+	if s.self != nil {
+		selfID = s.self.ID
+	}
+	s.mu.Unlock()
+	if peerID == selfID {
+		out.Outgoing = true // Saved Messages: Telegram does not set Out there
+	}
+	out.FromID = peerID
+	if out.Outgoing {
+		out.FromID = selfID
 	}
 	return out
 }

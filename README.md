@@ -58,6 +58,10 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `GET` | `/telegram/dialogs?limit=50` | Recent private chats (limit 1–100) |
 | `GET` | `/telegram/dialogs/:peer/messages?limit=50&before_id=0` | Message history, newest first |
 | `POST` | `/telegram/dialogs/:peer/messages` | Send `{"text": "..."}` (max 4096 chars) |
+| `PATCH` | `/telegram/dialogs/:peer/messages/:id` | Edit your message: `{"text": "..."}` |
+| `DELETE` | `/telegram/dialogs/:peer/messages/:id?for_everyone=true` | Delete a message (only for you unless `for_everyone`) |
+| `PUT` | `/telegram/dialogs/:peer/messages/:id/reaction` | React: `{"emoji": "👍"}` |
+| `DELETE` | `/telegram/dialogs/:peer/messages/:id/reaction` | Remove your reaction |
 | `POST` | `/telegram/webhooks` | Subscribe: `{"url": "https://...", "peer": "+380..."}`; returns the signing `secret` once |
 | `GET` | `/telegram/webhooks` | List subscriptions with delivered / failed / dropped counters |
 | `DELETE` | `/telegram/webhooks/:id` | Unsubscribe |
@@ -81,8 +85,21 @@ session file. Subscriptions live in memory and are lost on restart, so
 subscribers should re-register on startup.
 
 Subscribe to one chat (`peer` as above) or to every private chat (`"*"` or
-omitted). Each new message, incoming or outgoing, including those sent from
-your phone, is POSTed as:
+omitted). Events cover both sides and every device, including your phone and
+this API:
+
+| `type` | When | Payload |
+|---|---|---|
+| `message.new` | a message is sent or received | `message` |
+| `message.edited` | its text or media changes | `message` with `edited_at` |
+| `message.reaction` | a reaction is added, changed or removed | `reaction: {message_id, reactions}`, plus `message` when known |
+| `message.deleted` | messages are deleted | `message_ids` |
+
+Telegram reports deletions by ID only. The server traces them to their chat
+through an in-memory cache of the last 10,000 messages it has seen (IDs only,
+no content); untraceable deletions go to all-chats subscribers without `peer`.
+
+A `message.new` event looks like:
 
 ```json
 {

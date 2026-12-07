@@ -33,6 +33,10 @@ func (s *Service) RegisterRoutes(r gin.IRouter, apiToken string) {
 	api.GET("/dialogs", s.listDialogs)
 	api.GET("/dialogs/:peer/messages", s.listMessages)
 	api.POST("/dialogs/:peer/messages", s.sendMessage)
+	api.PATCH("/dialogs/:peer/messages/:id", s.editMessage)
+	api.DELETE("/dialogs/:peer/messages/:id", s.deleteMessage)
+	api.PUT("/dialogs/:peer/messages/:id/reaction", s.setReaction)
+	api.DELETE("/dialogs/:peer/messages/:id/reaction", s.removeReaction)
 
 	api.POST("/webhooks", s.createWebhook)
 	api.GET("/webhooks", s.listWebhooks)
@@ -66,8 +70,12 @@ func writeError(c *gin.Context, err error) {
 		status = http.StatusConflict
 	case errors.Is(err, auth.ErrPasswordInvalid):
 		status = http.StatusUnprocessableEntity
-	case errors.Is(err, ErrPeerNotFound), errors.Is(err, ErrSubscriptionNotFound):
+	case errors.Is(err, ErrPeerNotFound), errors.Is(err, ErrSubscriptionNotFound), errors.Is(err, ErrMessageNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, ErrInvalidReaction):
+		status = http.StatusUnprocessableEntity
+	case errors.Is(err, ErrNotAllowed):
+		status = http.StatusForbidden
 	case errors.Is(err, ErrInvalidWebhookURL):
 		status = http.StatusBadRequest
 	case errors.Is(err, ErrTooManySubscriptions):
@@ -188,6 +196,83 @@ func (s *Service) sendMessage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"id": id})
+}
+
+// messageID parses the :id path parameter, answering 400 when it is invalid.
+func messageID(c *gin.Context) (int, bool) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "id must be a positive message ID"})
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Service) editMessage(c *gin.Context) {
+	id, ok := messageID(c)
+	if !ok {
+		return
+	}
+	var body struct {
+		Text string `json:"text" binding:"required,max=4096"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	if err := s.Edit(c.Request.Context(), c.Param("peer"), id, body.Text); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Service) deleteMessage(c *gin.Context) {
+	id, ok := messageID(c)
+	if !ok {
+		return
+	}
+	forEveryone, err := strconv.ParseBool(c.DefaultQuery("for_everyone", "false"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "for_everyone must be true or false"})
+		return
+	}
+	if err := s.Delete(c.Request.Context(), c.Param("peer"), id, forEveryone); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Service) setReaction(c *gin.Context) {
+	id, ok := messageID(c)
+	if !ok {
+		return
+	}
+	var body struct {
+		Emoji string `json:"emoji" binding:"required,max=32"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	if err := s.React(c.Request.Context(), c.Param("peer"), id, body.Emoji); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Service) removeReaction(c *gin.Context) {
+	id, ok := messageID(c)
+	if !ok {
+		return
+	}
+	if err := s.React(c.Request.Context(), c.Param("peer"), id, ""); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func (s *Service) createWebhook(c *gin.Context) {
