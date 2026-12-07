@@ -886,6 +886,25 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EchatResponse' }
 
+  /health:
+    get:
+      tags: [Accounts]
+      summary: Liveness
+      description: 200 while the server runs. Account login states are in GET /accounts.
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: Running.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok] }
+                  version: { type: string, description: Build (git commit). }
+                  accounts: { type: integer }
+
   /accounts:
     get:
       tags: [Accounts]

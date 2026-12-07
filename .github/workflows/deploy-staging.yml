@@ -1,0 +1,84 @@
+name: Deploy Staging
+
+# Builds a static binary here (the server needs no Go), copies it to the
+# Hetzner server and restarts the systemd user service. If the new build
+# does not pass /health, the previous one is restored.
+#
+# Automatic deploys are off until the server is set up (issue #1,
+# devops/DEPLOYMENT.md). Until then the workflow
+# only runs by hand: Actions → Deploy Staging → Run workflow.
+on:
+  # push:
+  #   branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SSH: ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}
+      APP_DIR: go-messenger-api # in the deploy user's home
+      PORT: 8090
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Build for the server's architecture
+        run: |
+          ARCH=$(ssh -o StrictHostKeyChecking=accept-new "$SSH" uname -m)
+          case "$ARCH" in x86_64) GOARCH=amd64 ;; aarch64) GOARCH=arm64 ;; *) echo "unknown arch $ARCH"; exit 1 ;; esac
+          VERSION=${GITHUB_SHA::7}
+          CGO_ENABLED=0 GOOS=linux GOARCH=$GOARCH go build -trimpath \
+            -ldflags "-s -w -X github.com/evgeniidatsiuk/go-messenger-api/internal/gateway.Version=$VERSION" \
+            -o go-messenger-api .
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Upload
+        run: |
+          ssh "$SSH" "mkdir -p ~/$APP_DIR/releases/$VERSION"
+          scp go-messenger-api "$SSH:~/$APP_DIR/releases/$VERSION/go-messenger-api"
+
+      - name: Switch, restart, health check
+        run: |
+          ssh "$SSH" VERSION="$VERSION" APP_DIR="$APP_DIR" PORT="$PORT" 'bash -s' <<'EOF'
+            set -euo pipefail
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            cd ~/"$APP_DIR"
+            for f in .env accounts.json; do
+              [ -f "$f" ] || { echo "ERROR: missing ~/$APP_DIR/$f (see devops/DEPLOYMENT.md)"; exit 1; }
+            done
+            PREVIOUS=$(readlink current || true)
+            ln -sfn "releases/$VERSION" current
+            systemctl --user restart go-messenger-api
+
+            for i in $(seq 1 20); do
+              if curl -fs "http://127.0.0.1:$PORT/health" | grep -q "\"version\":\"$VERSION\""; then
+                echo "Healthy: $VERSION (attempt $i)"
+                ls -1t releases | tail -n +6 | xargs -r -I{} rm -rf "releases/{}" # keep 5
+                exit 0
+              fi
+              sleep 2
+            done
+
+            echo "Health check failed; logs:"
+            journalctl --user -u go-messenger-api -n 50 --no-pager || true
+            if [ -n "$PREVIOUS" ]; then
+              echo "Rolling back to $PREVIOUS"
+              ln -sfn "$PREVIOUS" current
+              systemctl --user restart go-messenger-api
+            fi
+            exit 1
+          EOF

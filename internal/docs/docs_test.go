@@ -66,6 +66,7 @@ func TestSpecCoversRoutes(t *testing.T) {
 		slog.New(slog.DiscardHandler)).RegisterRoutes(r, "token")
 	whatsapp.New(whatsapp.Config{}, slog.New(slog.DiscardHandler)).RegisterRoutes(r, "token")
 	r.GET("/accounts", func(*gin.Context) {}) // served by the gateway, next to its token dispatch
+	r.GET("/health", func(*gin.Context) {})
 
 	paths := loadSpec(t)["paths"].(map[string]any)
 	inCode := map[string]bool{}

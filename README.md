@@ -353,7 +353,8 @@ Next, before easy_crm_backend switches from e-chat:
   - [ ] compare one real e-chat webhook with ours (especially `sender.id`) so existing customers still match
 - [ ] Keep the CRM-ID → Telegram-ID link across restarts, or accept the limit
 - [x] Several accounts in one server (one per store and messenger), picked by API token
-- [ ] Deploy: Docker image, HTTPS, a private persistent volume for `data/`, a health endpoint
+- [x] Deploy to Hetzner next to easy_crm: CI-built binary, systemd user service, nginx + certbot, `/health`, rollback ([devops/DEPLOYMENT.md](devops/DEPLOYMENT.md))
+- [ ] Do the one-time server setup and the first staging deploy
 - [ ] Alert when an account is logged out, banned or disconnected (from `GET /accounts`)
 
 WhatsApp:

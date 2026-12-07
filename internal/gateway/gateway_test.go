@@ -77,6 +77,7 @@ func TestDispatchByToken(t *testing.T) {
 		{"by id, media link", "GET", "/a/store-a/whatsapp/media/forged/x.pdf", nil, 404, "not found"},
 		{"unknown id", "GET", "/a/nope/whatsapp/login/status", nil, 404, "not found"},
 		{"accounts without admin token", "GET", "/accounts", []string{"Authorization", "Bearer " + tokenA}, 401, ""},
+		{"health", "GET", "/health", nil, 200, `"accounts":3`},
 		{"accounts", "GET", "/accounts", []string{"Authorization", "Bearer " + admin}, 200, `"id":"store-b"`},
 	}
 	for _, tt := range tests {

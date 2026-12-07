@@ -50,7 +50,7 @@ func main() {
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.ListenAndServe() }()
-	log.Printf("listening on http://%s with %d account(s) (docs at /api/docs)", srv.Addr, len(cfg.Accounts))
+	log.Printf("go-messenger-api %s listening on http://%s with %d account(s) (docs at /api/docs)", gateway.Version, srv.Addr, len(cfg.Accounts))
 
 	select {
 	case err := <-serveErr:

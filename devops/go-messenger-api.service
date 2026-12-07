@@ -1,0 +1,22 @@
+# systemd user unit: ~/.config/systemd/user/go-messenger-api.service
+# Runs as the deploy user (no root, no sudo in CI). Needs, once, as root:
+#   loginctl enable-linger <user>
+# Logs: journalctl --user -u go-messenger-api -f
+[Unit]
+Description=go-messenger-api (Telegram and WhatsApp gateway)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/go-messenger-api
+EnvironmentFile=%h/go-messenger-api/.env
+ExecStart=%h/go-messenger-api/current/go-messenger-api
+Restart=always
+RestartSec=3
+# Accounts stop within the server's 10 s shutdown timeout.
+TimeoutStopSec=20
+# Sessions and account files it creates are readable by the user only.
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

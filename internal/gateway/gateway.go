@@ -132,6 +132,17 @@ func (g *Gateway) Mount(r gin.IRouter) {
 	r.Any("/echat/whatsapp/*rest", g.dispatch(WhatsApp, header("Api-Key"), echatUnauthorized))
 	r.Any("/a/:account/*rest", g.byAccountID)
 	r.GET("/accounts", g.listAccounts)
+	r.GET("/health", g.health)
+}
+
+// Version is the build, set with -ldflags "-X …/internal/gateway.Version=…".
+var Version = "dev"
+
+// health answers 200 while the server runs, for deploy checks and uptime
+// monitors. Account states, which need re-linking by a person, are in
+// GET /accounts.
+func (g *Gateway) health(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "version": Version, "accounts": len(g.accounts)})
 }
 
 func bearerToken(r *http.Request) string {
