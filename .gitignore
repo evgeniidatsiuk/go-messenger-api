@@ -27,3 +27,7 @@ telegram.session.json
 # WhatsApp device keys: grant full access to the account
 whatsapp.db
 whatsapp.db-*
+# Accounts: API tokens; sessions of every account
+accounts.json
+/data/
+accounts.*.json
