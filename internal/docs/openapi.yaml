@@ -11,12 +11,22 @@ info:
     The API is a **pure proxy**: it stores nothing besides each messenger's
     session (Telegram's session file, WhatsApp's device keys). Webhook
     subscriptions live in memory and are lost on restart.
+
+    **Accounts.** One server runs several numbers, e.g. the Telegram and
+    WhatsApp of each store, listed in `ACCOUNTS_FILE`. Each account has its
+    own API token, and the token picks the account: the bearer token on
+    `/telegram` and `/whatsapp` routes, the `Api` / `Api-Key` header on e-chat
+    routes. So every path below serves every account. Media links, opened
+    without a token, carry the account instead: `/a/{account}/telegram/media/…`.
+    Any route also works under `/a/{account}`, still with its token.
   license:
     name: Unlicensed
 servers:
   - url: http://localhost:8080
     description: Local
 tags:
+  - name: Accounts
+    description: The accounts this server runs.
   - name: Telegram login
     description: One-time QR-code login. The session is saved and reused on restart.
   - name: Telegram messages
@@ -876,6 +886,23 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EchatResponse' }
 
+  /accounts:
+    get:
+      tags: [Accounts]
+      summary: List accounts and their login state
+      description: For monitoring, e.g. alert when an account is `logged_out` or not `connected`. Disabled unless `ADMIN_TOKEN` is set.
+      operationId: listAccounts
+      security: [{ adminToken: [] }]
+      responses:
+        '200':
+          description: Every account, in config order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AccountStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
 webhooks:
   message.new:
     post:
@@ -1040,6 +1067,10 @@ components:
       in: header
       name: Api
       description: e-chat's API key header; set it to `TELEGRAM_API_TOKEN`.
+    adminToken:
+      type: http
+      scheme: bearer
+      description: The `ADMIN_TOKEN` value.
     whatsappToken:
       type: http
       scheme: bearer
@@ -1448,3 +1479,15 @@ components:
         message_id: { type: string, description: The ID the message was sent with. }
         status: { type: string, enum: ['1', '2', '3', '4'] }
         description: { type: string }
+
+    AccountStatus:
+      type: object
+      required: [id, messenger, status]
+      properties:
+        id: { type: string, example: store-a-whatsapp }
+        messenger: { type: string, enum: [telegram, whatsapp] }
+        status:
+          description: The account's login status.
+          oneOf:
+            - $ref: '#/components/schemas/LoginStatus'
+            - $ref: '#/components/schemas/WhatsAppLoginStatus'

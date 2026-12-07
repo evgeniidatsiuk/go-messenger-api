@@ -10,6 +10,40 @@ API docs: `http://localhost:8080/api/docs` (Swagger UI; spec at
 `/api/docs/openapi.yaml`). A test fails if a route is added without being
 documented.
 
+## Accounts (several numbers)
+
+One server runs several messenger accounts: for example the Telegram and
+WhatsApp numbers of each store in the CRM. List them in a JSON file
+(see [`accounts.example.json`](accounts.example.json)) and point
+`ACCOUNTS_FILE` at it:
+
+```sh
+cp accounts.example.json accounts.json && chmod 600 accounts.json   # edit the tokens
+export ACCOUNTS_FILE=accounts.json TELEGRAM_APP_ID=… TELEGRAM_APP_HASH=… ADMIN_TOKEN=$(openssl rand -hex 32)
+go run .
+```
+
+Each account has its own session (`data/<id>.session.json` or
+`data/<id>.whatsapp.db`), webhooks and **API token, and the token picks the
+account**: the bearer token on `/telegram` and `/whatsapp` routes, the `Api` /
+`Api-Key` header on e-chat routes. That is how e-chat tells accounts apart
+too, so the CRM keeps its per-store keys and every URL stays the same. Link
+each account once at `/telegram/login?token=<its token>` or
+`/whatsapp/login?token=<its token>`.
+
+- Media links are opened without a token, so they carry the account:
+  `/a/<id>/telegram/media/…`. Any route also works under `/a/<id>/`, still
+  with its token.
+- `GET /accounts` with `Authorization: Bearer $ADMIN_TOKEN` lists every
+  account and its login state, for monitoring.
+- The file must be readable by its owner only (`chmod 600`); `accounts.json`
+  and `data/` are in `.gitignore`.
+- `PUBLIC_URL`, `ADMIN_TOKEN`, `DATA_DIR`, `TELEGRAM_APP_ID` and
+  `TELEGRAM_APP_HASH` can be in the file or in the environment.
+
+Without `ACCOUNTS_FILE`, the variables below define one Telegram and one
+WhatsApp account, as before, with their existing session files.
+
 ## Telegram
 
 Exposes **your own Telegram account** (not a bot) over HTTP via MTProto
@@ -36,15 +70,15 @@ with the Telegram app; the session is saved to disk and reused on restart.
 |---|---|---|---|
 | `TELEGRAM_APP_ID` | yes | – | App ID from my.telegram.org; Telegram is disabled without it |
 | `TELEGRAM_APP_HASH` | yes | – | App hash from my.telegram.org |
-| `TELEGRAM_API_TOKEN` | strongly advised | none (open!) | Bearer token required on every `/telegram` route |
+| `TELEGRAM_API_TOKEN` | yes | – | Bearer token on every `/telegram` route, at least 16 characters; it also picks the account |
 | `TELEGRAM_SESSION_PATH` | no | `telegram.session.json` | Where the auth key is stored |
 | `TELEGRAM_PUBLIC_URL` | for media links | none | Public base URL of this server, e.g. `https://msg.example.com`; without it messages carry no `media.url` |
 | `TELEGRAM_MEDIA_SECRET` | no | `TELEGRAM_API_TOKEN` | Key that signs media download links; changing it invalidates links already sent |
 | `TELEGRAM_ECHAT_WEBHOOK_URL` | no | none | Subscribes this URL to all chats in e-chat format at startup |
 
 > **Security:** the session file grants full access to the account. It is in
-> `.gitignore`; never commit or share it. Without `TELEGRAM_API_TOKEN`, anyone
-> who can reach the server can read and send your messages.
+> `.gitignore`; never commit or share it. The API token is required: the
+> server refuses to start without one.
 
 ### Endpoints
 
@@ -68,7 +102,7 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `POST` | `/telegram/webhooks` | Subscribe: `{"url": "https://...", "peer": "+380..."}`; returns the signing `secret` once |
 | `GET` | `/telegram/webhooks` | List subscriptions with delivered / failed / dropped counters |
 | `DELETE` | `/telegram/webhooks/:id` | Unsubscribe |
-| `GET` | `/telegram/media/:peer/:id?sig=...` | Download a message's file. No token: the link is signed (it is the `media.url` of a message) |
+| `GET` | `/a/:account/telegram/media/:peer/:id?sig=...` | Download a message's file. No token: the link is signed (it is the `media.url` of a message) |
 
 `:peer` is a numeric user ID (from `/dialogs`), a `@username` or a `+phone`
 number. The Telegram service chat (777000) carries login codes, so it is never
@@ -221,7 +255,7 @@ on restart. Unlinking the device on the phone logs the server out.
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `WHATSAPP_ENABLED` | yes | – | `true` turns WhatsApp on |
-| `WHATSAPP_API_TOKEN` | strongly advised | none (open!) | Bearer token on `/whatsapp` routes; the `Api-Key` of the e-chat routes |
+| `WHATSAPP_API_TOKEN` | yes | – | Bearer token on `/whatsapp` routes and the `Api-Key` of the e-chat routes, at least 16 characters |
 | `WHATSAPP_STORE_PATH` | no | `whatsapp.db` | Where the device keys are stored |
 | `PUBLIC_URL` / `WHATSAPP_PUBLIC_URL` | for media links | none | Public base URL of this server; without it messages carry no `media.url` |
 | `WHATSAPP_MEDIA_SECRET` | no | `WHATSAPP_API_TOKEN` | Key that seals media links |
@@ -242,7 +276,7 @@ on restart. Unlinking the device on the phone logs the server out.
 | `PUT` / `DELETE` | `/whatsapp/chats/:peer/messages/:id/reaction` | Set (`{"emoji": "👍"}`) or remove your reaction |
 | `POST` / `GET` | `/whatsapp/webhooks` | Subscribe / list, as for Telegram |
 | `DELETE` | `/whatsapp/webhooks/:id` | Unsubscribe |
-| `GET` | `/whatsapp/media/:token/:name` | Download a message's file. No token: the link is sealed (it is the `media.url` of a message) |
+| `GET` | `/a/:account/whatsapp/media/:token/:name` | Download a message's file. No token: the link is sealed (it is the `media.url` of a message) |
 
 `:peer` is a phone number (`+380…` or digits) or a JID (`…@s.whatsapp.net`).
 A number is checked against WhatsApp before the first send (paced, and the
@@ -318,6 +352,9 @@ Next, before easy_crm_backend switches from e-chat:
   - [ ] attachment from the CRM arrives; customer's photo/document opens from the CRM via `media`
   - [ ] compare one real e-chat webhook with ours (especially `sender.id`) so existing customers still match
 - [ ] Keep the CRM-ID → Telegram-ID link across restarts, or accept the limit
+- [x] Several accounts in one server (one per store and messenger), picked by API token
+- [ ] Deploy: Docker image, HTTPS, a private persistent volume for `data/`, a health endpoint
+- [ ] Alert when an account is logged out, banned or disconnected (from `GET /accounts`)
 
 WhatsApp:
 
