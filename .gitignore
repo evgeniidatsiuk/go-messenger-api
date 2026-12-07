@@ -30,4 +30,4 @@ whatsapp.db-*
 # Accounts: API tokens; sessions of every account
 accounts.json
 /data/
-accounts.*.json
+!accounts.example.json

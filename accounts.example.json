@@ -1,0 +1,24 @@
+{
+  "public_url": "https://msg.example.com",
+  "data_dir": "data",
+  "accounts": [
+    {
+      "id": "store-a-telegram",
+      "messenger": "telegram",
+      "api_token": "replace-with-openssl-rand-hex-32",
+      "echat_webhook_url": "https://crm.example.com/webhooks/telegram"
+    },
+    {
+      "id": "store-a-whatsapp",
+      "messenger": "whatsapp",
+      "api_token": "another-openssl-rand-hex-32",
+      "echat_webhook_url": "https://crm.example.com/webhooks/whatsapp"
+    },
+    {
+      "id": "store-b-telegram",
+      "messenger": "telegram",
+      "api_token": "a-third-openssl-rand-hex-32",
+      "echat_webhook_url": "https://crm.example.com/webhooks/telegram"
+    }
+  ]
+}
