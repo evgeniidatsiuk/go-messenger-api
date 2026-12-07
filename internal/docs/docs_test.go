@@ -12,6 +12,7 @@ import (
 	"github.com/goccy/go-yaml"
 
 	"github.com/evgeniidatsiuk/go-messenger-api/internal/telegram"
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/whatsapp"
 )
 
 func loadSpec(t *testing.T) map[string]any {
@@ -63,6 +64,7 @@ func TestSpecCoversRoutes(t *testing.T) {
 	Register(r)
 	telegram.New(telegram.Config{AppID: 1, AppHash: "x", SessionPath: t.TempDir() + "/s.json"},
 		slog.New(slog.DiscardHandler)).RegisterRoutes(r, "token")
+	whatsapp.New(whatsapp.Config{}, slog.New(slog.DiscardHandler)).RegisterRoutes(r, "token")
 
 	paths := loadSpec(t)["paths"].(map[string]any)
 	inCode := map[string]bool{}

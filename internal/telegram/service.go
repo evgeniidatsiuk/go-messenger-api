@@ -16,6 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/remotefile"
+
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/lru"
+
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -114,10 +118,10 @@ type Service struct {
 	// (e-chat's message.id) to the Telegram message ID, for later edits and
 	// deletes. pendingSends maps a send's random_id to that client ID until
 	// Telegram reports the message ID.
-	clientMsgs  *lru[string, int]
+	clientMsgs  *lru.Cache[string, int]
 	mediaSecret []byte
 	// resolved caches @username / +phone lookups, which Telegram limits most.
-	resolved     *lru[string, int64]
+	resolved     *lru.Cache[string, int64]
 	pendingSends sync.Map // int64 → string
 
 	updMu   sync.Mutex
@@ -148,8 +152,8 @@ func New(cfg Config, log *slog.Logger) *Service {
 		hub:        NewHub(log),
 		gaps:       gaps,
 		msgs:       newMsgCache(msgCacheSize),
-		clientMsgs: newLRU[string, int](msgCacheSize),
-		resolved:   newLRU[string, int64](msgCacheSize),
+		clientMsgs: lru.New[string, int](msgCacheSize),
+		resolved:   lru.New[string, int64](msgCacheSize),
 	}
 	if cfg.Limits == (Limits{}) {
 		cfg.Limits = DefaultLimits()
@@ -461,7 +465,7 @@ func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
 	if h, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok {
 		out.ReplyTo = h.ReplyToMsgID
 	}
-	s.msgs.update(m.ID, func(i msgInfo) msgInfo {
+	s.msgs.Update(m.ID, func(i msgInfo) msgInfo {
 		i.peerID, i.content, i.reactions = peerID, contentHash(out), reactionsKey(out.Reactions)
 		return i
 	})
@@ -604,7 +608,7 @@ func (s *Service) SendWith(ctx context.Context, peer, text string, opt SendOptio
 		if len([]rune(text)) > captionMaxLen {
 			return 0, fmt.Errorf("%w: a caption is at most %d characters", ErrInvalidMessage, captionMaxLen)
 		}
-		f, err := fetchFile(ctx, opt.FileURL)
+		f, err := remotefile.Fetch(ctx, opt.FileURL)
 		if err != nil {
 			return 0, err
 		}
@@ -712,7 +716,7 @@ func (s *Service) lookupPeer(ctx context.Context, peer string) (tg.InputPeerClas
 }
 
 func (s *Service) cachedResolve(key string) (tg.InputPeerClass, int64, bool) {
-	id, ok := s.resolved.get(key)
+	id, ok := s.resolved.Get(key)
 	if !ok {
 		return nil, 0, false
 	}
@@ -732,7 +736,7 @@ func (s *Service) fromResolved(res *tg.ContactsResolvedPeer, label, cacheKey str
 		}
 	}
 	if ip, ok := s.cachedPeer(p.UserID); ok {
-		s.resolved.put(cacheKey, p.UserID)
+		s.resolved.Put(cacheKey, p.UserID)
 		return ip, p.UserID, nil
 	}
 	return nil, 0, fmt.Errorf("%w: %s", ErrPeerNotFound, label)

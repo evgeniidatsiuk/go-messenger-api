@@ -1,7 +1,7 @@
 # go-messenger-api
 
 An "open messaging" HTTP gateway for personal messenger accounts (Telegram
-now, WhatsApp next), also used as a vehicle for learning production-grade Go.
+and WhatsApp), also used as a vehicle for learning production-grade Go.
 
 Run it: `go run .` → `http://localhost:8080/api/docs`
 
@@ -193,7 +193,107 @@ Limits:
 - Edits made on the phone to messages sent through the API are not forwarded.
 - Reactions and deletions are not sent: e-chat has no such webhooks.
 
-### Messenger roadmap
+## WhatsApp
+
+Exposes **your own WhatsApp account** over HTTP, linked as a companion device
+by QR code, like WhatsApp Web, through
+[whatsmeow](https://github.com/tulir/whatsmeow).
+
+> **Ban risk:** whatsmeow is an unofficial client, and WhatsApp bans numbers
+> that look like bulk senders. Use a number you can afford to lose, keep the
+> default pacing, and avoid messaging many people who never wrote first.
+> The official alternative is the WhatsApp Business Cloud API: Meta business
+> verification, paid conversations, and templates outside the 24-hour window.
+
+### Setup
+
+```sh
+export WHATSAPP_ENABLED=true
+export WHATSAPP_API_TOKEN=$(openssl rand -hex 32)
+go run .
+```
+
+Open `http://localhost:8080/whatsapp/login?token=$WHATSAPP_API_TOKEN` and scan
+the code in WhatsApp → Settings → Linked devices → Link a device. The device
+keys are saved to `whatsapp.db` (SQLite, mode 0600, in `.gitignore`) and reused
+on restart. Unlinking the device on the phone logs the server out.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `WHATSAPP_ENABLED` | yes | – | `true` turns WhatsApp on |
+| `WHATSAPP_API_TOKEN` | strongly advised | none (open!) | Bearer token on `/whatsapp` routes; the `Api-Key` of the e-chat routes |
+| `WHATSAPP_STORE_PATH` | no | `whatsapp.db` | Where the device keys are stored |
+| `PUBLIC_URL` / `WHATSAPP_PUBLIC_URL` | for media links | none | Public base URL of this server; without it messages carry no `media.url` |
+| `WHATSAPP_MEDIA_SECRET` | no | `WHATSAPP_API_TOKEN` | Key that seals media links |
+| `WHATSAPP_ECHAT_WEBHOOK_URL` | no | none | Subscribes this URL to all chats in e-chat format at startup |
+
+### Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/whatsapp/login` | Browser login page with the QR code |
+| `GET` | `/whatsapp/login/status` | `connecting`, `logged_out`, `waiting_scan`, `authorized`, `failed`, plus `connected` |
+| `POST` | `/whatsapp/login/qr` | Start a QR login |
+| `GET` | `/whatsapp/login/qr.png` | Current QR code as PNG |
+| `POST` | `/whatsapp/logout` | Unlink this device |
+| `POST` | `/whatsapp/chats/:peer/messages` | Send `{"text", "file_url", "reply_to", "client_id"}` |
+| `PATCH` | `/whatsapp/chats/:peer/messages/:id` | Edit your message (WhatsApp allows 20 minutes) |
+| `DELETE` | `/whatsapp/chats/:peer/messages/:id` | Delete your message for everyone |
+| `PUT` / `DELETE` | `/whatsapp/chats/:peer/messages/:id/reaction` | Set (`{"emoji": "👍"}`) or remove your reaction |
+| `POST` / `GET` | `/whatsapp/webhooks` | Subscribe / list, as for Telegram |
+| `DELETE` | `/whatsapp/webhooks/:id` | Unsubscribe |
+| `GET` | `/whatsapp/media/:token/:name` | Download a message's file. No token: the link is sealed (it is the `media.url` of a message) |
+
+`:peer` is a phone number (`+380…` or digits) or a JID (`…@s.whatsapp.net`).
+A number is checked against WhatsApp before the first send (paced, and the
+result is cached).
+
+How it differs from Telegram:
+
+- **No chat list and no history.** WhatsApp keeps messages on the phone, not
+  on a server a linked device can query, and this server stores nothing. Use
+  webhooks to receive messages.
+- **Direct chats only.** Groups, status updates and channels are not forwarded.
+- **Hidden numbers.** WhatsApp may address people by LID (a private ID). The
+  number is filled in from the message or the device store when WhatsApp
+  provides it; otherwise `peer.phone` is empty and the e-chat webhook skips the
+  message.
+- **Media links carry the file's key.** WhatsApp cannot look a message up by
+  ID, so `media.url` holds the file's server path and decryption key, sealed
+  with AES-GCM. Nothing is stored. WhatsApp deletes media after a few weeks,
+  and then the link answers 410.
+- **Pacing is stricter.** WhatsApp bans instead of asking you to wait. Sends:
+  a burst of 3, then 1 every 2 s, and 1 per second per chat. Number checks:
+  a burst of 3, then 1 every 5 s. Over 30 s of queue → 429 / `Too many
+  requests. try again later`.
+
+### e-chat compatibility (WhatsApp)
+
+| e-chat | here |
+|---|---|
+| `https://e-chat.tech/api/whatsapp/v1` | `{this server}/echat/whatsapp/v1` |
+| `Api-Key: <e-chat key>` | `Api-Key: <WHATSAPP_API_TOKEN>` |
+| webhooks set up in e-chat's dashboard | `WHATSAPP_ECHAT_WEBHOOK_URL=https://<crm>/webhooks/whatsapp` |
+
+- `POST /messages/send` (`{number, message: {id, text, file}, contact: {number}}`)
+  answers `SUCCESS` as soon as it is accepted, as e-chat does. The outcome
+  follows as an `outgoing_message_status` webhook: `1` delivered, `2` not on
+  WhatsApp (the CRM falls back to another channel), `3` send error, `4` rate
+  limited or not linked. A retry with the same `message.id` is not sent twice.
+- `PUT /messages/edit/:id` and `DELETE /messages/delete/:id` take the CRM's
+  message ID and are confirmed by `edited_message_status` / `deleted_message_status`.
+- Incoming messages and messages sent from the phone arrive as
+  `incoming_message` / `outgoing_message` with `message.file` = the media link,
+  whose last path segment is the file name.
+
+Limits:
+
+- The CRM-ID → WhatsApp-ID link is kept in memory (last 10,000), as for Telegram.
+- e-chat's `message.type` values for media (`image`, `video`, `audio`,
+  `document`, …) and `timestamp` format are our best guess; compare with a real
+  e-chat webhook on staging.
+
+## Messenger roadmap
 
 Done so far:
 
@@ -219,7 +319,16 @@ Next, before easy_crm_backend switches from e-chat:
   - [ ] compare one real e-chat webhook with ours (especially `sender.id`) so existing customers still match
 - [ ] Keep the CRM-ID → Telegram-ID link across restarts, or accept the limit
 
-What comes next (scoped tokens, SSE, WhatsApp, …) is in the roadmap below.
+WhatsApp:
+
+- [x] QR linking, text and file sending, edit, delete, reactions, webhooks, sealed media links, pacing
+- [x] e-chat compatible WhatsApp API (asynchronous, with status webhooks)
+- [ ] Live test with a spare number: link, send/receive text and files, edit/delete/react, a LID-addressed contact
+- [ ] Pairing by phone code (`PairPhone`) for servers without a screen
+- [ ] Delivery and read receipts as `message.status` events
+- [ ] easy_crm_backend: WhatsApp base URL from an env variable; staging test like Telegram's, plus status `2` → fallback
+
+What comes next (scoped tokens, SSE, …) is in the roadmap below.
 
 ## Roadmap
 
@@ -240,7 +349,8 @@ read them as worked examples.
 
 ### 1. Project structure and idiomatic design
 
-- [ ] Move `main.go` to `cmd/api/main.go`; keep `internal/telegram`, extract the hub into a messenger-agnostic `internal/webhook`. No `utils`, `models` or `helpers` packages
+- [x] Extract what messengers share into small packages: `internal/webhook` (hub), `internal/lru`, `internal/ratelimit`, `internal/remotefile`, `internal/echat`. No `utils`, `models` or `helpers` packages
+- [ ] Move `main.go` to `cmd/api/main.go`
 - [ ] Handlers depend on small interfaces **declared next to the handlers** (`MessageSender`, `DialogLister`), not on `*telegram.Service` (the opposite of the Java habit)
 - [ ] Constructor injection by hand, no DI framework: `NewServer(cfg, telegram, hub, logger)`
 - [ ] Config from environment variables into a typed struct (`Addr`, `Telegram{AppID, AppHash, SessionPath, APIToken}`), validated at startup
@@ -322,10 +432,11 @@ read them as worked examples.
 
 ### 10. Stretch
 
-- [ ] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow) under `/whatsapp`, same QR-login model. Unofficial, so use a number you can afford to have banned. Only then extract a common `Messenger` interface
+- [x] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow) under `/whatsapp`, same QR-login model. Unofficial, so use a number you can afford to have banned
+- [ ] Now that there are two, extract a common `Messenger` interface, if the handlers really share enough
 - [ ] gRPC API with a server-streaming `Events` call next to REST (`buf`, interceptors)
 - [ ] Transactional outbox publishing message events to NATS or Kafka, with an idempotent consumer
-- [ ] Generics: `Hub[E any]` shared by messengers, a typed `Cache[K, V]` for peers
+- [x] Generics: `webhook.Hub[K, E]` shared by messengers (peer key and event type as parameters, a `Stamper[E]` constraint), a typed `lru.Cache[K, V]`
 - [ ] A CLI client in `cmd/msgctl` (`send`, `tail` events) sharing the API types
 
 ## Habits to unlearn

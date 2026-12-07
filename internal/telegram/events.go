@@ -113,7 +113,7 @@ func (s *Service) onEditMessage(_ context.Context, e tg.Entities, u *tg.UpdateEd
 	}
 	s.rememberUsers(e)
 
-	prev, known := s.msgs.get(m.ID)
+	prev, known := s.msgs.Get(m.ID)
 	msg := s.newMessage(m, peerID) // also updates the cache
 	editDate, _ := m.GetEditDate()
 
@@ -147,12 +147,12 @@ func (s *Service) onMessageReactions(_ context.Context, e tg.Entities, u *tg.Upd
 	s.rememberUsers(e)
 	rs := newReactions(u.Reactions)
 	key := reactionsKey(rs)
-	prev, known := s.msgs.get(u.MsgID)
+	prev, known := s.msgs.Get(u.MsgID)
 	if known && prev.reactions == key {
 		return nil
 	}
 	prev.peerID, prev.reactions = peerID, key
-	s.msgs.put(u.MsgID, prev)
+	s.msgs.Put(u.MsgID, prev)
 	s.hub.Publish(peerID, Event{Type: EventMessageReaction, Peer: s.knownUser(peerID),
 		Reaction: &ReactionChange{MessageID: u.MsgID, Reactions: rs}})
 	return nil
@@ -164,11 +164,11 @@ func (s *Service) onMessageReactions(_ context.Context, e tg.Entities, u *tg.Upd
 func (s *Service) onDeleteMessages(_ context.Context, _ tg.Entities, u *tg.UpdateDeleteMessages) error {
 	byPeer := map[int64][]int{}
 	for _, id := range u.Messages {
-		info, ok := s.msgs.get(id)
+		info, ok := s.msgs.Get(id)
 		if ok && info.deleted {
 			continue // deleted through this API; already published by Delete
 		}
-		s.msgs.remove(id)
+		s.msgs.Remove(id)
 		byPeer[info.peerID] = append(byPeer[info.peerID], id) // peerID 0 when unknown
 	}
 	for peerID, ids := range byPeer {

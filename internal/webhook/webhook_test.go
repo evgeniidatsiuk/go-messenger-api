@@ -1,4 +1,4 @@
-package telegram
+package webhook
 
 import (
 	"encoding/json"
@@ -11,12 +11,35 @@ import (
 	"time"
 )
 
-func newTestHub(t *testing.T) *Hub {
+// testEvent is a minimal event: what the hub needs and nothing else.
+type testEvent struct {
+	ID             string `json:"id"`
+	SubscriptionID string `json:"subscription_id"`
+	Text           string `json:"text"`
+}
+
+func (e testEvent) Stamp(id, sub string) testEvent {
+	e.ID, e.SubscriptionID = id, sub
+	return e
+}
+
+func encodeJSON(e testEvent) ([]byte, bool) {
+	b, err := json.Marshal(e)
+	return b, err == nil
+}
+
+type testHub struct{ *Hub[int64, testEvent] }
+
+func (h testHub) Subscribe(url, peer string, peerID int64) (Subscription[int64], error) {
+	return h.Hub.Subscribe(url, peer, peerID, "json", encodeJSON)
+}
+
+func newTestHub(t *testing.T) testHub {
 	t.Helper()
-	h := NewHub(slog.New(slog.DiscardHandler))
-	h.retryBase = time.Millisecond
+	h := NewHub[int64, testEvent](slog.New(slog.DiscardHandler))
+	h.RetryBase = time.Millisecond
 	t.Cleanup(h.Close)
-	return h
+	return testHub{h}
 }
 
 func waitFor(t *testing.T, cond func() bool) {
@@ -49,18 +72,18 @@ func TestHubDeliversSignedEvent(t *testing.T) {
 	if sub.Secret == "" {
 		t.Fatal("secret not returned on create")
 	}
-	h.Publish(42, Event{Type: EventMessageNew, Peer: &User{ID: 42}, Message: &Message{ID: 7, Text: "hi"}})
+	h.Publish(42, testEvent{Text: "hi"})
 
 	r, body := <-got, <-bodies
 	want := "sha256=" + Sign(sub.Secret, r.Header.Get("X-Webhook-Timestamp"), body)
 	if s := r.Header.Get("X-Webhook-Signature"); s != want {
 		t.Fatalf("signature = %q, want %q", s, want)
 	}
-	var ev Event
+	var ev testEvent
 	if err := json.Unmarshal(body, &ev); err != nil {
 		t.Fatal(err)
 	}
-	if ev.SubscriptionID != sub.ID || ev.Message.Text != "hi" || ev.ID != r.Header.Get("X-Webhook-Id") {
+	if ev.SubscriptionID != sub.ID || ev.Text != "hi" || ev.ID != r.Header.Get("X-Webhook-Id") {
 		t.Fatalf("unexpected event %+v", ev)
 	}
 	if l := h.List(); len(l) != 1 || l[0].Secret != "" {
@@ -77,8 +100,8 @@ func TestHubFiltersByPeer(t *testing.T) {
 	h := newTestHub(t)
 	one, _ := h.Subscribe(srv.URL, "1", 1)
 	all, _ := h.Subscribe(srv.URL, "*", 0)
-	h.Publish(2, Event{Type: EventMessageNew})
-	h.Publish(1, Event{Type: EventMessageNew})
+	h.Publish(2, testEvent{})
+	h.Publish(1, testEvent{})
 
 	waitFor(t, func() bool { return hits.Load() == 3 })
 	stats := map[string]uint64{}
@@ -116,7 +139,7 @@ func TestHubRetries(t *testing.T) {
 			if _, err := h.Subscribe(srv.URL, "*", 0); err != nil {
 				t.Fatal(err)
 			}
-			h.Publish(1, Event{Type: EventMessageNew})
+			h.Publish(1, testEvent{})
 			waitFor(t, func() bool { s := h.List()[0]; return s.Delivered+s.Failed == 1 })
 
 			s := h.List()[0]
@@ -151,7 +174,7 @@ func TestHubUnsubscribeStopsDelivery(t *testing.T) {
 	if err := h.Unsubscribe(sub.ID); err != nil {
 		t.Fatal(err)
 	}
-	h.Publish(1, Event{Type: EventMessageNew})
+	h.Publish(1, testEvent{})
 	time.Sleep(50 * time.Millisecond)
 	if hits.Load() != 0 || len(h.List()) != 0 {
 		t.Fatalf("hits = %d, subs = %d", hits.Load(), len(h.List()))

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/echat"
 	"github.com/gin-gonic/gin"
 	"github.com/gotd/td/tg"
 )
@@ -94,7 +95,7 @@ func TestEncodeEchatSentThroughAPI(t *testing.T) {
 
 func TestFlexString(t *testing.T) {
 	t.Parallel()
-	var v struct{ A, B, C flexString }
+	var v struct{ A, B, C echat.FlexString }
 	if err := json.Unmarshal([]byte(`{"A":"x1","B":12345,"C":null}`), &v); err != nil {
 		t.Fatal(err)
 	}
@@ -106,8 +107,8 @@ func TestFlexString(t *testing.T) {
 func TestEchatTarget(t *testing.T) {
 	t.Parallel()
 	s := echatService(t)
-	s.clientMsgs.put("crm-uuid", 77)
-	s.msgs.put(77, msgInfo{peerID: 42})
+	s.clientMsgs.Put("crm-uuid", 77)
+	s.msgs.Put(77, msgInfo{peerID: 42})
 	tests := []struct {
 		id   string
 		peer string
@@ -164,10 +165,10 @@ func TestLinkSendsBeforeDispatch(t *testing.T) {
 		&tg.UpdateMessageID{ID: 555, RandomID: 99},
 		&tg.UpdateNewMessage{Message: &tg.Message{ID: 555}},
 	}})
-	if id, ok := s.clientMsgs.get("crm-uuid"); !ok || id != 555 {
+	if id, ok := s.clientMsgs.Get("crm-uuid"); !ok || id != 555 {
 		t.Fatalf("client ID not linked: %d %v", id, ok)
 	}
-	if info, _ := s.msgs.get(555); info.clientID != "crm-uuid" {
+	if info, _ := s.msgs.Get(555); info.clientID != "crm-uuid" {
 		t.Fatalf("message not tagged with client ID: %+v", info)
 	}
 	if _, pending := s.pendingSends.Load(int64(99)); pending {

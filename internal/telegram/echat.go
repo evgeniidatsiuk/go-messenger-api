@@ -10,7 +10,6 @@ package telegram
 // Webhooks in e-chat's shape come from a subscription with format "echat".
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/echat"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gotd/td/tgerr"
 )
@@ -27,40 +28,20 @@ import (
 // FormatEchat is e-chat's webhook JSON.
 const FormatEchat = "echat"
 
-// flexString accepts a JSON string or number; e-chat clients send IDs as both.
-type flexString string
-
-func (f *flexString) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) > 0 && b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		*f = flexString(s)
-		return nil
-	}
-	if string(b) == "null" {
-		return nil
-	}
-	*f = flexString(b)
-	return nil
-}
-
 type echatRequest struct {
 	User struct {
-		Number flexString `json:"number"`
+		Number echat.FlexString `json:"number"`
 	} `json:"user"`
 	Message struct {
-		ID       flexString `json:"id"`
-		Text     string     `json:"text"`
-		FilePath string     `json:"file_path"`
-		ReplyTo  flexString `json:"reply_to"`
+		ID       echat.FlexString `json:"id"`
+		Text     string           `json:"text"`
+		FilePath string           `json:"file_path"`
+		ReplyTo  echat.FlexString `json:"reply_to"`
 	} `json:"message"`
 	Receiver struct {
-		ID       flexString `json:"id"`
-		Username string     `json:"username"`
-		Phone    flexString `json:"phone"`
+		ID       echat.FlexString `json:"id"`
+		Username string           `json:"username"`
+		Phone    echat.FlexString `json:"phone"`
 	} `json:"receiver"`
 }
 
@@ -71,15 +52,14 @@ type echatResponse struct {
 	Description string `json:"description,omitempty"`
 }
 
-// e-chat error descriptions. Clients match on these words to choose between
-// retrying and falling back to another channel, so keep them verbatim.
+// e-chat error descriptions, shared with the other messengers.
 const (
-	echatUserNotFound   = "User does not exist"
-	echatTooManyReqs    = "Too many requests. try again later"
-	echatSendError      = "Send error. Try again"
-	echatNeedActivation = "Number requires activation"
-	echatInvalidNumber  = "Invalid user number"
-	echatInvalidAPIKey  = "Invalid API key"
+	echatUserNotFound   = echat.UserNotFound
+	echatTooManyReqs    = echat.TooManyReqs
+	echatSendError      = echat.SendError
+	echatNeedActivation = echat.NeedActivation
+	echatInvalidNumber  = echat.InvalidNumber
+	echatInvalidAPIKey  = echat.InvalidAPIKey
 )
 
 func echatError(c *gin.Context, description string) {
@@ -106,22 +86,13 @@ func echatDescription(err error) string {
 	}
 }
 
-func digitsOnly(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, s)
-}
-
 func (s *Service) selfPhone() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.self == nil {
 		return ""
 	}
-	return digitsOnly(s.self.Phone)
+	return echat.Digits(s.self.Phone)
 }
 
 func (s *Service) registerEchatRoutes(r gin.IRouter, apiToken string) {
@@ -154,7 +125,7 @@ func (s *Service) bindEchat(c *gin.Context) (echatRequest, bool) {
 		echatError(c, echatDescription(err))
 		return req, false
 	}
-	if self := s.selfPhone(); self == "" || digitsOnly(string(req.User.Number)) != self {
+	if self := s.selfPhone(); self == "" || echat.Digits(string(req.User.Number)) != self {
 		echatError(c, echatInvalidNumber)
 		return req, false
 	}
@@ -173,7 +144,7 @@ func (s *Service) echatSend(c *gin.Context) {
 	}
 	clientID := string(msg.ID)
 	if clientID != "" {
-		if tgID, ok := s.clientMsgs.get(clientID); ok {
+		if tgID, ok := s.clientMsgs.Get(clientID); ok {
 			// A retry of a send that went through: do not send it twice.
 			c.JSON(http.StatusOK, echatResponse{Status: "SUCCESS", MessageID: clientID, TelegramID: strconv.Itoa(tgID)})
 			return
@@ -188,7 +159,7 @@ func (s *Service) echatSend(c *gin.Context) {
 	if u := strings.TrimPrefix(strings.TrimSpace(req.Receiver.Username), "@"); u != "" {
 		candidates = append(candidates, "@"+u)
 	}
-	if p := digitsOnly(string(req.Receiver.Phone)); p != "" {
+	if p := echat.Digits(string(req.Receiver.Phone)); p != "" {
 		candidates = append(candidates, "+"+p)
 	}
 	if len(candidates) == 0 {
@@ -224,8 +195,8 @@ var peerAndIDRe = regexp.MustCompile(`^(\d+)_(\d+)$`)
 // echatTarget finds the chat and Telegram message for an e-chat message ID:
 // the client's own ID from a send, or "<peer>_<message>" from a webhook.
 func (s *Service) echatTarget(id string) (peer string, tgID int, ok bool) {
-	if tgID, ok := s.clientMsgs.get(id); ok {
-		if info, ok := s.msgs.get(tgID); ok && info.peerID != 0 {
+	if tgID, ok := s.clientMsgs.Get(id); ok {
+		if info, ok := s.msgs.Get(tgID); ok && info.peerID != 0 {
 			return strconv.FormatInt(info.peerID, 10), tgID, true
 		}
 	}
@@ -340,7 +311,7 @@ func (s *Service) encodeEchat(ev Event) ([]byte, bool) {
 	sender := echatSender{
 		ID:    strconv.FormatInt(p.ID, 10),
 		Name:  strings.TrimSpace(p.FirstName + " " + p.LastName),
-		Phone: digitsOnly(p.Phone),
+		Phone: echat.Digits(p.Phone),
 	}
 	if p.Username != "" {
 		sender.Username = "@" + p.Username

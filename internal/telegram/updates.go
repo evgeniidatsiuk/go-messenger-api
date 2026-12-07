@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/webhook"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/tg"
 )
@@ -68,7 +69,7 @@ func (s *Service) onNewMessage(_ context.Context, e tg.Entities, u *tg.UpdateNew
 	}
 	s.rememberUsers(e)
 	msg := s.newMessage(m, peerID)
-	info, _ := s.msgs.get(m.ID)
+	info, _ := s.msgs.Get(m.ID)
 	s.hub.Publish(peerID, Event{Type: EventMessageNew, Peer: s.knownUser(peerID), Message: &msg, ClientMessageID: info.clientID})
 	return nil
 }
@@ -83,9 +84,9 @@ func (s *Service) publishSent(peerID int64, u *tg.UpdateShortSentMessage, text s
 		msg.FromID = s.self.ID
 	}
 	s.mu.Unlock()
-	s.msgs.put(msg.ID, msgInfo{peerID: peerID, content: contentHash(msg), clientID: opt.ClientID})
+	s.msgs.Put(msg.ID, msgInfo{peerID: peerID, content: contentHash(msg), clientID: opt.ClientID})
 	if opt.ClientID != "" {
-		s.clientMsgs.put(opt.ClientID, msg.ID)
+		s.clientMsgs.Put(opt.ClientID, msg.ID)
 	}
 	s.hub.Publish(peerID, Event{Type: EventMessageNew, Peer: s.knownUser(peerID), Message: &msg, ClientMessageID: opt.ClientID})
 }
@@ -113,8 +114,8 @@ func (s *Service) linkSends(u tg.UpdatesClass) {
 			continue
 		}
 		clientID := v.(string)
-		s.clientMsgs.put(clientID, id.ID)
-		s.msgs.update(id.ID, func(i msgInfo) msgInfo { i.clientID = clientID; return i })
+		s.clientMsgs.Put(clientID, id.ID)
+		s.msgs.Update(id.ID, func(i msgInfo) msgInfo { i.clientID = clientID; return i })
 	}
 }
 
@@ -131,8 +132,8 @@ func (s *Service) Subscribe(ctx context.Context, url, peer, format string) (Subs
 	default:
 		return Subscription{}, fmt.Errorf("%w: unknown format %q", ErrInvalidWebhookURL, format)
 	}
-	if isAllPeers(peer) {
-		return s.hub.SubscribeFormat(url, "*", 0, format, encode)
+	if webhook.IsAllPeers(peer) {
+		return s.hub.Subscribe(url, "*", 0, format, encode)
 	}
 	if err := s.authorized(); err != nil {
 		return Subscription{}, err
@@ -141,7 +142,7 @@ func (s *Service) Subscribe(ctx context.Context, url, peer, format string) (Subs
 	if err != nil {
 		return Subscription{}, err
 	}
-	return s.hub.SubscribeFormat(url, peer, id, format, encode)
+	return s.hub.Subscribe(url, peer, id, format, encode)
 }
 
 func (s *Service) Unsubscribe(id string) error   { return s.hub.Unsubscribe(id) }

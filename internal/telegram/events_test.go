@@ -15,7 +15,7 @@ import (
 func newTestService(t *testing.T) *Service {
 	t.Helper()
 	s := New(Config{AppID: 1, AppHash: "x", SessionPath: t.TempDir() + "/s.json"}, slog.New(slog.DiscardHandler))
-	s.hub.retryBase = time.Millisecond
+	s.hub.RetryBase = time.Millisecond
 	t.Cleanup(s.hub.Close)
 	return s
 }
@@ -32,7 +32,7 @@ func subscribe(t *testing.T, s *Service, peer string, peerID int64) <-chan Event
 		ch <- ev
 	}))
 	t.Cleanup(srv.Close)
-	if _, err := s.hub.Subscribe(srv.URL, peer, peerID); err != nil {
+	if _, err := s.hub.Subscribe(srv.URL, peer, peerID, FormatNative, encodeNative); err != nil {
 		t.Fatal(err)
 	}
 	return ch
@@ -164,7 +164,7 @@ func TestDeletedThroughAPIIsNotRepeated(t *testing.T) {
 	t.Parallel()
 	s := newTestService(t)
 	ch := subscribe(t, s, "*", 0)
-	s.msgs.put(10, msgInfo{peerID: 42, deleted: true}) // as Delete leaves it
+	s.msgs.Put(10, msgInfo{peerID: 42, deleted: true}) // as Delete leaves it
 	_ = s.onDeleteMessages(context.Background(), tg.Entities{}, &tg.UpdateDeleteMessages{Messages: []int{10}})
 	if got := events(ch); len(got) != 0 {
 		t.Fatalf("got %+v, want nothing", got)
@@ -174,14 +174,14 @@ func TestDeletedThroughAPIIsNotRepeated(t *testing.T) {
 func TestMsgCacheEvicts(t *testing.T) {
 	t.Parallel()
 	c := newMsgCache(2)
-	c.put(1, msgInfo{peerID: 1})
-	c.put(2, msgInfo{peerID: 2})
-	c.get(1) // 1 is now more recent than 2
-	c.put(3, msgInfo{peerID: 3})
-	if _, ok := c.get(2); ok {
+	c.Put(1, msgInfo{peerID: 1})
+	c.Put(2, msgInfo{peerID: 2})
+	c.Get(1) // 1 is now more recent than 2
+	c.Put(3, msgInfo{peerID: 3})
+	if _, ok := c.Get(2); ok {
 		t.Error("least recently used entry was not evicted")
 	}
-	if _, ok := c.get(1); !ok {
+	if _, ok := c.Get(1); !ok {
 		t.Error("recently used entry was evicted")
 	}
 }
@@ -195,5 +195,16 @@ func TestSavedMessagesAreOutgoing(t *testing.T) {
 	}
 	if m := s.newMessage(msgFrom(2, 42, "hi", 0), 42); m.Outgoing || m.FromID != 42 {
 		t.Errorf("incoming message = %+v, want incoming from 42", m)
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

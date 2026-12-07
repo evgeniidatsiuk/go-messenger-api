@@ -10,16 +10,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
-	"net/url"
-	"path"
 	"strconv"
 	"strings"
-	"time"
+
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/remotefile"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gotd/td/telegram/downloader"
@@ -27,84 +24,29 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-const (
-	// MaxFileBytes bounds a file sent from a URL. It is held in memory while
-	// uploading. Telegram itself allows up to 2 GB.
-	MaxFileBytes  = 50 << 20
-	fetchTimeout  = time.Minute
-	captionMaxLen = 1024
-)
+const captionMaxLen = 1024
 
+// File errors, shared with other messengers.
 var (
-	ErrFileFetch    = errors.New("could not download the file")
-	ErrFileTooLarge = fmt.Errorf("file is larger than %d MB", MaxFileBytes>>20)
+	ErrFileFetch    = remotefile.ErrFetch
+	ErrFileTooLarge = remotefile.ErrTooLarge
 )
-
-type fetchedFile struct {
-	name, mime string
-	data       []byte
-}
-
-var fileClient = &http.Client{Timeout: fetchTimeout}
-
-// fetchFile downloads rawURL, up to MaxFileBytes.
-func fetchFile(ctx context.Context, rawURL string) (fetchedFile, error) {
-	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fetchedFile{}, fmt.Errorf("%w: not an http(s) URL", ErrFileFetch)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return fetchedFile{}, fmt.Errorf("%w: %v", ErrFileFetch, err)
-	}
-	resp, err := fileClient.Do(req)
-	if err != nil {
-		return fetchedFile{}, fmt.Errorf("%w: %v", ErrFileFetch, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fetchedFile{}, fmt.Errorf("%w: server answered %d", ErrFileFetch, resp.StatusCode)
-	}
-	if resp.ContentLength > MaxFileBytes {
-		return fetchedFile{}, ErrFileTooLarge
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxFileBytes+1))
-	if err != nil {
-		return fetchedFile{}, fmt.Errorf("%w: %v", ErrFileFetch, err)
-	}
-	if len(data) > MaxFileBytes {
-		return fetchedFile{}, ErrFileTooLarge
-	}
-
-	f := fetchedFile{data: data, name: path.Base(u.Path)}
-	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition")); err == nil && params["filename"] != "" {
-		f.name = params["filename"]
-	}
-	if f.name == "" || f.name == "/" || f.name == "." {
-		f.name = "file"
-	}
-	f.mime, _, _ = mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if f.mime == "" || f.mime == "application/octet-stream" {
-		f.mime, _, _ = mime.ParseMediaType(http.DetectContentType(data))
-	}
-	return f, nil
-}
 
 // inputMedia uploads f and describes it for messages.sendMedia: common image
 // types go as photos, everything else as a document with its file name.
-func (s *Service) inputMedia(ctx context.Context, f fetchedFile) (tg.InputMediaClass, error) {
-	file, err := uploader.NewUploader(s.client.API()).FromBytes(ctx, f.name, f.data)
+func (s *Service) inputMedia(ctx context.Context, f remotefile.File) (tg.InputMediaClass, error) {
+	file, err := uploader.NewUploader(s.client.API()).FromBytes(ctx, f.Name, f.Data)
 	if err != nil {
 		return nil, fmt.Errorf("upload file: %w", err)
 	}
-	switch f.mime {
+	switch f.Mime {
 	case "image/jpeg", "image/png", "image/webp":
 		return &tg.InputMediaUploadedPhoto{File: file}, nil
 	}
 	return &tg.InputMediaUploadedDocument{
 		File:       file,
-		MimeType:   f.mime,
-		Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: f.name}},
+		MimeType:   f.Mime,
+		Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: f.Name}},
 	}, nil
 }
 

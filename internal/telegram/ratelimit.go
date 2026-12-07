@@ -15,8 +15,11 @@ package telegram
 import (
 	"context"
 	"errors"
-	"sync"
 	"time"
+
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/ratelimit"
+
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/lru"
 
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
@@ -48,52 +51,6 @@ func DefaultLimits() Limits {
 		ResolveInterval: 6 * time.Second, ResolveBurst: 3,
 		CallInterval: 100 * time.Millisecond, CallBurst: 20,
 		MaxQueueWait: 30 * time.Second, MaxFloodWait: time.Minute,
-	}
-}
-
-// bucket is a token bucket in its GCRA form: tat is the theoretical arrival
-// time of the next call, and a call may go when it is at most
-// (burst-1)·interval ahead of now. Pushing tat forward pauses the bucket.
-type bucket struct {
-	mu       sync.Mutex
-	interval time.Duration
-	burst    int
-	tat      time.Time
-}
-
-func newBucket(interval time.Duration, burst int) *bucket {
-	if burst < 1 {
-		burst = 1
-	}
-	return &bucket{interval: interval, burst: burst}
-}
-
-// reserve books the next slot and returns how long to wait for it, or false
-// without booking when that wait exceeds maxWait.
-func (b *bucket) reserve(now time.Time, maxWait time.Duration) (time.Duration, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	tat := b.tat
-	if tat.Before(now) {
-		tat = now
-	}
-	delay := tat.Add(-time.Duration(b.burst-1) * b.interval).Sub(now)
-	if delay < 0 {
-		delay = 0
-	}
-	if delay > maxWait {
-		return delay, false
-	}
-	b.tat = tat.Add(b.interval)
-	return delay, true
-}
-
-// pauseUntil keeps the bucket closed until t, burst included.
-func (b *bucket) pauseUntil(t time.Time) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if closed := t.Add(time.Duration(b.burst-1) * b.interval); closed.After(b.tat) {
-		b.tat = closed
 	}
 }
 
@@ -140,8 +97,8 @@ func classify(in bin.Encoder) (callKind, int64) {
 // pacer is the rate-limiting middleware.
 type pacer struct {
 	lim   Limits
-	kinds map[callKind]*bucket
-	peers *lru[int64, *bucket]
+	kinds map[callKind]*ratelimit.Bucket
+	peers *lru.Cache[int64, *ratelimit.Bucket]
 	now   func() time.Time
 	sleep func(context.Context, time.Duration) error
 	warn  func(msg string, args ...any)
@@ -150,13 +107,13 @@ type pacer struct {
 func newPacer(lim Limits, warn func(string, ...any)) *pacer {
 	return &pacer{
 		lim: lim,
-		kinds: map[callKind]*bucket{
-			kindSend:    newBucket(lim.SendInterval, lim.SendBurst),
-			kindResolve: newBucket(lim.ResolveInterval, lim.ResolveBurst),
-			kindOther:   newBucket(lim.CallInterval, lim.CallBurst),
-			kindFile:    newBucket(0, 1), // only ever paused by FLOOD_WAIT
+		kinds: map[callKind]*ratelimit.Bucket{
+			kindSend:    ratelimit.NewBucket(lim.SendInterval, lim.SendBurst),
+			kindResolve: ratelimit.NewBucket(lim.ResolveInterval, lim.ResolveBurst),
+			kindOther:   ratelimit.NewBucket(lim.CallInterval, lim.CallBurst),
+			kindFile:    ratelimit.NewBucket(0, 1), // only ever paused by FLOOD_WAIT
 		},
-		peers: newLRU[int64, *bucket](10_000),
+		peers: lru.New[int64, *ratelimit.Bucket](10_000),
 		now:   time.Now,
 		sleep: sleepCtx,
 		warn:  warn,
@@ -177,11 +134,11 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *pacer) peerBucket(id int64) *bucket {
-	var b *bucket
-	p.peers.update(id, func(cur *bucket) *bucket {
+func (p *pacer) peerBucket(id int64) *ratelimit.Bucket {
+	var b *ratelimit.Bucket
+	p.peers.Update(id, func(cur *ratelimit.Bucket) *ratelimit.Bucket {
 		if cur == nil {
-			cur = newBucket(p.lim.PeerInterval, 1)
+			cur = ratelimit.NewBucket(p.lim.PeerInterval, 1)
 		}
 		b = cur
 		return cur
@@ -192,12 +149,12 @@ func (p *pacer) peerBucket(id int64) *bucket {
 // wait queues the call behind its kind's bucket and, for a send, its chat's,
 // for at most maxWait.
 func (p *pacer) wait(ctx context.Context, kind callKind, peer int64, maxWait time.Duration) error {
-	buckets := []*bucket{p.kinds[kind]}
+	buckets := []*ratelimit.Bucket{p.kinds[kind]}
 	if kind == kindSend && peer != 0 {
 		buckets = append(buckets, p.peerBucket(peer))
 	}
 	for _, b := range buckets {
-		d, ok := b.reserve(p.now(), maxWait)
+		d, ok := b.Reserve(p.now(), maxWait)
 		if !ok {
 			return ErrBusy
 		}
@@ -223,7 +180,7 @@ func (p *pacer) Handle(next tg.Invoker) telegram.InvokeFunc {
 				return err
 			}
 			// Pause this kind of call for everyone, not just this caller.
-			p.kinds[kind].pauseUntil(p.now().Add(d))
+			p.kinds[kind].PauseUntil(p.now().Add(d))
 			p.warn("telegram FLOOD_WAIT", "kind", kind.String(), "wait", d, "attempt", attempt)
 			if d > p.lim.MaxFloodWait || attempt == 3 {
 				return err

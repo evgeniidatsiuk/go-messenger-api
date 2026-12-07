@@ -87,13 +87,13 @@ func (s *Service) Delete(ctx context.Context, peer string, id int, forEveryone b
 	}
 	// This session gets no update for its own deletion, so publish it here
 	// and mark it, in case the update does arrive later.
-	s.msgs.put(id, msgInfo{peerID: peerID, deleted: true})
+	s.msgs.Put(id, msgInfo{peerID: peerID, deleted: true})
 	s.hub.Publish(peerID, Event{Type: EventMessageDeleted, Peer: s.knownUser(peerID), MessageIDs: []int{id}})
 	return nil
 }
 
 func (s *Service) checkMessagePeer(ctx context.Context, id int, peerID int64) error {
-	if info, ok := s.msgs.get(id); ok && !info.deleted {
+	if info, ok := s.msgs.Get(id); ok && !info.deleted {
 		if info.peerID != peerID {
 			return ErrMessageNotFound
 		}

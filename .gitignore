@@ -24,3 +24,6 @@
 telegram.session.json
 *.session.json
 *.log
+# WhatsApp device keys: grant full access to the account
+whatsapp.db
+whatsapp.db-*

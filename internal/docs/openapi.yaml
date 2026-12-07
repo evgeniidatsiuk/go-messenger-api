@@ -4,12 +4,13 @@ info:
   version: 0.1.0
   summary: Open messaging gateway for personal messenger accounts.
   description: |
-    Exposes your own messenger account (Telegram today) over a plain HTTP API:
-    read and send direct messages, and receive new messages in real time via
-    signed webhooks.
+    Exposes your own messenger accounts (Telegram and WhatsApp) over a plain
+    HTTP API: send direct messages and files, edit, delete and react, and
+    receive messages in real time via signed webhooks.
 
-    The API is a **pure proxy**: it stores nothing besides the Telegram session
-    file. Webhook subscriptions live in memory and are lost on restart.
+    The API is a **pure proxy**: it stores nothing besides each messenger's
+    session (Telegram's session file, WhatsApp's device keys). Webhook
+    subscriptions live in memory and are lost on restart.
   license:
     name: Unlicensed
 servers:
@@ -22,6 +23,12 @@ tags:
     description: Direct (private) chats only; groups and channels are skipped. The Telegram service chat (user 777000, which carries login codes) is never listed, read, written to or forwarded.
   - name: Telegram webhooks
     description: Real-time delivery of new messages to your HTTP endpoint.
+  - name: WhatsApp login
+    description: Link this server as a WhatsApp companion device by QR code, like WhatsApp Web. The device keys are saved and reused on restart.
+  - name: WhatsApp messages
+    description: Direct chats only. WhatsApp keeps no history for a linked device to fetch and nothing is stored here, so there is no chat list or history; receive messages through webhooks.
+  - name: WhatsApp webhooks
+    description: Real-time delivery of WhatsApp events to your HTTP endpoint.
   - name: e-chat compatible
     description: |
       The Telegram part of the e-chat.tech API, so a client built for e-chat
@@ -34,6 +41,12 @@ tags:
       e-chat `description` (`User does not exist`, `Too many requests. try again
       later`, `Send error. Try again`, `Number requires activation`, `Invalid user
       number`), which e-chat clients use to choose between retry and fallback.
+
+      WhatsApp: base URL `https://e-chat.tech/api/whatsapp/v1` becomes
+      `{this server}/echat/whatsapp/v1`, the `Api-Key` header takes
+      `WHATSAPP_API_TOKEN`, and webhooks come from `WHATSAPP_ECHAT_WEBHOOK_URL`.
+      As with e-chat, sends are answered once accepted and their outcome
+      follows as a status webhook.
 security:
   - bearerAuth: []
 
@@ -512,6 +525,357 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EchatResponse' }
 
+  /whatsapp/login:
+    get:
+      tags: [WhatsApp login]
+      summary: Login page
+      description: Browser page that shows the QR code and keeps it fresh. Pass the token as `?token=`.
+      operationId: whatsappLoginPage
+      security: [{ whatsappToken: [] }, { tokenQuery: [] }]
+      responses:
+        '200':
+          description: HTML page.
+          content: { text/html: { schema: { type: string } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /whatsapp/login/status:
+    get:
+      tags: [WhatsApp login]
+      summary: Login state
+      operationId: whatsappLoginStatus
+      security: [{ whatsappToken: [] }]
+      responses:
+        '200':
+          description: Current state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhatsAppLoginStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /whatsapp/login/qr:
+    post:
+      tags: [WhatsApp login]
+      summary: Start a QR login
+      description: |
+        Links this server as a companion device. Scan the code in WhatsApp →
+        Settings → Linked devices → Link a device. Idempotent: does nothing while
+        a login is running or a device is linked.
+      operationId: whatsappStartLogin
+      security: [{ whatsappToken: [] }]
+      responses:
+        '202':
+          description: Login started; poll the status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhatsAppLoginStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /whatsapp/login/qr.png:
+    get:
+      tags: [WhatsApp login]
+      summary: Current QR code
+      operationId: whatsappQRCode
+      security: [{ whatsappToken: [] }, { tokenQuery: [] }]
+      responses:
+        '200':
+          description: PNG image.
+          content: { image/png: { schema: { type: string, format: binary } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /whatsapp/logout:
+    post:
+      tags: [WhatsApp login]
+      summary: Unlink this device
+      operationId: whatsappLogout
+      security: [{ whatsappToken: [] }]
+      responses:
+        '204': { description: Unlinked; the device keys are deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { $ref: '#/components/responses/Upstream' }
+
+  /whatsapp/chats/{peer}/messages:
+    parameters:
+      - $ref: '#/components/parameters/WhatsAppPeer'
+    post:
+      tags: [WhatsApp messages]
+      summary: Send a message
+      description: |
+        Sends text, or a file from `file_url` with `text` as its caption, and
+        answers once WhatsApp's server has accepted it. JPEG and PNG go as
+        photos, MP4 as video, audio (without caption) as audio, anything else as
+        a document. A phone number is first checked against WhatsApp.
+      operationId: whatsappSendMessage
+      security: [{ whatsappToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string, maxLength: 65536 }
+                file_url: { type: string, format: uri, maxLength: 2048, description: 'http(s) URL of a file to send (up to 50 MB).' }
+                reply_to: { type: string, description: ID of a message to quote. }
+                client_id: { type: string, maxLength: 128, description: 'Your own ID for the message, echoed as `client_message_id` in events.' }
+            example: { text: 'Ваше замовлення готове' }
+      responses:
+        '201':
+          description: Sent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string, example: 3EB0C431C26A1916E07A }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: The number is not on WhatsApp., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: Empty message, or the file could not be downloaded., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+        '504': { $ref: '#/components/responses/Timeout' }
+
+  /whatsapp/chats/{peer}/messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WhatsAppPeer'
+      - $ref: '#/components/parameters/WhatsAppMessageID'
+    patch:
+      tags: [WhatsApp messages]
+      summary: Edit your message
+      description: WhatsApp allows editing your own messages for 20 minutes.
+      operationId: whatsappEditMessage
+      security: [{ whatsappToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, maxLength: 65536 }
+      responses:
+        '204': { description: Edited. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/Upstream' }
+    delete:
+      tags: [WhatsApp messages]
+      summary: Delete your message for everyone
+      operationId: whatsappDeleteMessage
+      security: [{ whatsappToken: [] }]
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/Upstream' }
+
+  /whatsapp/chats/{peer}/messages/{id}/reaction:
+    parameters:
+      - $ref: '#/components/parameters/WhatsAppPeer'
+      - $ref: '#/components/parameters/WhatsAppMessageID'
+    put:
+      tags: [WhatsApp messages]
+      summary: React to a message
+      operationId: whatsappSetReaction
+      security: [{ whatsappToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji: { type: string, maxLength: 32, example: '👍' }
+      responses:
+        '204': { description: Reaction set. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/Upstream' }
+    delete:
+      tags: [WhatsApp messages]
+      summary: Remove your reaction
+      operationId: whatsappRemoveReaction
+      security: [{ whatsappToken: [] }]
+      responses:
+        '204': { description: Reaction removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { $ref: '#/components/responses/Upstream' }
+
+  /whatsapp/media/{token}/{name}:
+    get:
+      tags: [WhatsApp messages]
+      summary: Download a message's file
+      description: |
+        Fetches and decrypts the file from WhatsApp's media servers; nothing is
+        stored. Links come in events (`media.url`). The token is sealed with
+        AES-GCM under `WHATSAPP_MEDIA_SECRET` (or the API token), so links work
+        without the API token but cannot be forged. WhatsApp deletes media after
+        a while; then the link answers 410.
+      operationId: whatsappDownloadMedia
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: name, in: path, required: true, schema: { type: string }, description: File name, for the browser and for clients that take it from the URL. }
+      responses:
+        '200':
+          description: The file.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { description: WhatsApp no longer has the file., content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /whatsapp/webhooks:
+    post:
+      tags: [WhatsApp webhooks]
+      summary: Subscribe
+      description: Like the Telegram webhooks; `peer` is `+phone`, a JID, or `*` for all direct chats.
+      operationId: whatsappCreateWebhook
+      security: [{ whatsappToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, maxLength: 2048 }
+                peer: { type: string, maxLength: 64, default: '*' }
+                format: { type: string, enum: [native, echat], default: native }
+            example: { url: 'https://example.com/hook', peer: '+380501234567' }
+      responses:
+        '201':
+          description: Subscribed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhatsAppSubscription' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: Subscription limit reached.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    get:
+      tags: [WhatsApp webhooks]
+      summary: List subscriptions
+      operationId: whatsappListWebhooks
+      security: [{ whatsappToken: [] }]
+      responses:
+        '200':
+          description: Subscriptions, oldest first, without secrets.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/WhatsAppSubscription' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /whatsapp/webhooks/{id}:
+    delete:
+      tags: [WhatsApp webhooks]
+      summary: Unsubscribe
+      operationId: whatsappDeleteWebhook
+      security: [{ whatsappToken: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Removed. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /echat/whatsapp/v1/messages/send:
+    post:
+      tags: [e-chat compatible]
+      summary: Send a WhatsApp message (e-chat)
+      description: |
+        Accepts the message and answers `SUCCESS` with your `message.id`; the
+        outcome follows as an `outgoing_message_status` webhook (status 1
+        delivered, 2 not on WhatsApp, 3 send error, 4 rate limited or not
+        linked). A repeated send with the same ID is not sent twice.
+        `message.file` is an http(s) URL of a file to send, with `text` as caption.
+      operationId: echatWhatsAppSend
+      security: [{ echatWhatsAppKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatWhatsAppSendRequest' }
+            example:
+              number: '380501112233'
+              message: { id: 7f9c1e2a-crm-message-id, text: 'Ваше замовлення відправлено' }
+              contact: { number: '380671234567' }
+      responses:
+        '200':
+          description: '`SUCCESS` with `message_id`, or `ERROR` with `description`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+        '401':
+          description: Wrong `Api-Key`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+
+  /echat/whatsapp/v1/messages/edit/{id}:
+    put:
+      tags: [e-chat compatible]
+      summary: Edit a WhatsApp message (e-chat)
+      description: '`id` is the ID you sent the message with. On success an `edited_message_status` webhook follows.'
+      operationId: echatWhatsAppEdit
+      security: [{ echatWhatsAppKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number, text]
+              properties:
+                number: { type: string }
+                text: { type: string }
+      responses:
+        '200':
+          description: '`SUCCESS` or `ERROR`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+
+  /echat/whatsapp/v1/messages/delete/{id}:
+    delete:
+      tags: [e-chat compatible]
+      summary: Delete a WhatsApp message (e-chat)
+      description: Deletes for everyone. On success a `deleted_message_status` webhook follows.
+      operationId: echatWhatsAppDelete
+      security: [{ echatWhatsAppKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                number: { type: string }
+      responses:
+        '200':
+          description: '`SUCCESS` or `ERROR`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+
 webhooks:
   message.new:
     post:
@@ -618,6 +982,52 @@ webhooks:
           application/json:
             schema: { $ref: '#/components/schemas/EchatStatus' }
       responses: *webhookResponses
+  whatsapp.event:
+    post:
+      tags: [WhatsApp webhooks]
+      summary: WhatsApp event
+      description: |
+        `message.new`, `message.edited`, `message.reaction` and `message.deleted`
+        as for Telegram, for direct chats only (groups, status updates and
+        channels are skipped), plus `message.status` for requests the e-chat API
+        accepted before carrying them out. Signed and delivered like Telegram's.
+      operationId: onWhatsAppEvent
+      security: []
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WhatsAppEvent' }
+      responses: *webhookResponses
+  echat.whatsapp.message:
+    post:
+      tags: [e-chat compatible]
+      summary: WhatsApp message (e-chat format)
+      description: 'Incoming messages, and messages sent from the phone (`direction: outgoing`). Messages sent through the e-chat API are not echoed; edits, reactions and deletions are not sent.'
+      operationId: onEchatWhatsAppMessage
+      security: []
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatWhatsAppIncoming' }
+      responses: *webhookResponses
+  echat.whatsapp.status:
+    post:
+      tags: [e-chat compatible]
+      summary: WhatsApp request status (e-chat format)
+      description: The outcome of a send, edit or delete made through the e-chat API.
+      operationId: onEchatWhatsAppStatus
+      security: []
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatWhatsAppStatus' }
+      responses: *webhookResponses
 
 components:
   securitySchemes:
@@ -630,6 +1040,15 @@ components:
       in: header
       name: Api
       description: e-chat's API key header; set it to `TELEGRAM_API_TOKEN`.
+    whatsappToken:
+      type: http
+      scheme: bearer
+      description: The `WHATSAPP_API_TOKEN` value. Required on all `/whatsapp` routes when the variable is set.
+    echatWhatsAppKey:
+      type: apiKey
+      in: header
+      name: Api-Key
+      description: e-chat's WhatsApp API key header; set it to `WHATSAPP_API_TOKEN`.
     tokenQuery:
       type: apiKey
       in: query
@@ -659,6 +1078,19 @@ components:
       { name: X-Webhook-Timestamp, in: header, required: true, schema: { type: string, example: '1765101600' }, description: Unix seconds when this attempt was signed. }
     WebhookSignature:
       { name: X-Webhook-Signature, in: header, required: true, schema: { type: string, example: 'sha256=5d41402abc4b2a76b9719d911017c592…' } }
+    WhatsAppPeer:
+      name: peer
+      in: path
+      required: true
+      description: 'Phone number (`+380…` or digits) or JID (`…@s.whatsapp.net`, `…@lid`).'
+      schema: { type: string }
+      example: '+380501234567'
+    WhatsAppMessageID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+      description: WhatsApp message ID, from a send or a webhook event.
     Limit:
       name: limit
       in: query
@@ -906,3 +1338,113 @@ components:
         telegram_id: { type: string }
         number: { type: string }
         delivery_status: { type: string, enum: ['1'], description: '1 = delivered.' }
+
+    WhatsAppLoginStatus:
+      type: object
+      required: [state, connected]
+      properties:
+        state: { type: string, enum: [connecting, logged_out, waiting_scan, authorized, failed] }
+        connected: { type: boolean }
+        qr_code: { type: string, description: Raw QR payload while waiting_scan; or use /whatsapp/login/qr.png. }
+        qr_expires: { type: string, format: date-time }
+        error: { type: string }
+        user: { $ref: '#/components/schemas/WhatsAppContact' }
+
+    WhatsAppContact:
+      type: object
+      required: [jid]
+      properties:
+        jid: { type: string, example: 380501234567@s.whatsapp.net, description: 'Phone-based, or `…@lid` when WhatsApp hides the number.' }
+        phone: { type: string, description: 'Digits without "+", when known.' }
+        name: { type: string, description: Contact name or the name they chose. }
+
+    WhatsAppMessage:
+      type: object
+      required: [id, outgoing, text, date]
+      properties:
+        id: { type: string, example: 3EB0C431C26A1916E07A }
+        outgoing: { type: boolean }
+        text: { type: string, description: Text, or the caption of media. }
+        date: { type: string, format: date-time }
+        media: { $ref: '#/components/schemas/Media' }
+        reply_to: { type: string, description: ID of the quoted message. }
+        edited_at: { type: string, format: date-time }
+
+    WhatsAppSubscription:
+      allOf:
+        - $ref: '#/components/schemas/Subscription'
+        - type: object
+          properties:
+            peer_id: { type: string, description: Phone digits or JID; absent for all chats. }
+
+    WhatsAppEvent:
+      type: object
+      required: [id, type, subscription_id]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [message.new, message.edited, message.reaction, message.deleted, message.status] }
+        subscription_id: { type: string, format: uuid }
+        client_message_id: { type: string }
+        peer: { $ref: '#/components/schemas/WhatsAppContact' }
+        message: { $ref: '#/components/schemas/WhatsAppMessage' }
+        reaction:
+          type: object
+          properties:
+            message_id: { type: string }
+            emoji: { type: string, description: Empty when removed. }
+            outgoing: { type: boolean }
+        message_ids: { type: array, items: { type: string } }
+        delivery:
+          type: object
+          description: message.status only.
+          properties:
+            action: { type: string, enum: [send, edit, delete] }
+            code: { type: integer, enum: [1, 2, 3, 4], description: '1 delivered, 2 not on WhatsApp, 3 send error, 4 rate limited or not linked.' }
+            description: { type: string }
+
+    EchatWhatsAppSendRequest:
+      type: object
+      required: [number, message, contact]
+      properties:
+        number: { type: string, description: 'Phone of the linked account; anything else answers `Invalid user number`.' }
+        message:
+          type: object
+          properties:
+            id: { type: string, description: Your own ID for the message. }
+            text: { type: string }
+            file: { type: string, description: 'http(s) URL of a file to send (up to 50 MB).' }
+        contact:
+          type: object
+          required: [number]
+          properties:
+            number: { type: string }
+
+    EchatWhatsAppIncoming:
+      type: object
+      properties:
+        event: { type: string, enum: [incoming_message, outgoing_message] }
+        messenger: { type: string, enum: [whatsapp] }
+        direction: { type: string, enum: [incoming, outgoing] }
+        number: { type: string, description: This account's phone. }
+        message:
+          type: object
+          properties:
+            message_id: { type: string }
+            timestamp: { type: string, description: Unix seconds. }
+            type: { type: string, enum: [text, image, video, audio, document, sticker, location, contact, poll] }
+            text: { type: string }
+            file: { type: string, description: 'Download URL, ending in the file name; when a public URL is set.' }
+        contact:
+          type: object
+          properties:
+            number: { type: string }
+            name: { type: string }
+
+    EchatWhatsAppStatus:
+      type: object
+      properties:
+        event: { type: string, enum: [outgoing_message_status, edited_message_status, deleted_message_status] }
+        messenger: { type: string, enum: [whatsapp] }
+        message_id: { type: string, description: The ID the message was sent with. }
+        status: { type: string, enum: ['1', '2', '3', '4'] }
+        description: { type: string }
