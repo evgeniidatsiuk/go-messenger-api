@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/evgeniidatsiuk/go-messenger-api/internal/docs"
 	"github.com/evgeniidatsiuk/go-messenger-api/internal/telegram"
 
 	"github.com/gin-gonic/gin"
@@ -75,6 +76,7 @@ func main() {
 	router.GET("/posts", getPosts)
 	router.GET("/posts/:id", getPostByID)
 	router.POST("/posts", addPost)
+	docs.Register(router)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

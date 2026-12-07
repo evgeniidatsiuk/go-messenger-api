@@ -1,5 +1,7 @@
 // Package telegram exposes a personal Telegram account (not a bot) over HTTP:
-// QR-code login and direct messages, using the MTProto client API.
+// QR-code login, direct messages and webhooks for new messages, using the
+// MTProto client API. It is a pure proxy: nothing is stored besides the
+// session file.
 package telegram
 
 import (
@@ -17,6 +19,8 @@ import (
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/telegram/message"
+	"github.com/gotd/td/telegram/updates"
+	"github.com/gotd/td/telegram/updates/hook"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -83,12 +87,28 @@ type Service struct {
 	passwords chan passwordAttempt
 
 	peersMu sync.RWMutex
-	peers   map[int64]int64 // user ID → access hash
+	peers   map[int64]knownPeer
+
+	hub  *Hub
+	gaps *updates.Manager
+
+	updMu   sync.Mutex
+	runCtx  context.Context // set by Run; updates live under it
+	stopUpd context.CancelFunc
+	updDone chan struct{}
+}
+
+// knownPeer is what the API told us about a user; the access hash is needed
+// to address them.
+type knownPeer struct {
+	hash int64
+	user *User
 }
 
 // New builds the service. Call Run to connect.
 func New(cfg Config, log *slog.Logger) *Service {
 	dispatcher := tg.NewUpdateDispatcher()
+	gaps := updates.New(updates.Config{Handler: dispatcher})
 	s := &Service{
 		cfg:       cfg,
 		log:       log,
@@ -96,17 +116,23 @@ func New(cfg Config, log *slog.Logger) *Service {
 		ready:     make(chan struct{}),
 		state:     StateConnecting,
 		passwords: make(chan passwordAttempt),
-		peers:     make(map[int64]int64),
+		peers:     make(map[int64]knownPeer),
+		hub:       NewHub(log),
+		gaps:      gaps,
 	}
+	dispatcher.OnNewMessage(s.onNewMessage)
 	s.client = telegram.NewClient(cfg.AppID, cfg.AppHash, telegram.Options{
 		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
-		UpdateHandler:  dispatcher,
+		UpdateHandler:  gaps,
+		// Feed updates returned by our own calls (e.g. sends) to the manager too.
+		Middlewares: []telegram.Middleware{hook.UpdateHook(gaps.Handle)},
 	})
 	return s
 }
 
 // Run connects to Telegram and blocks until ctx is cancelled.
 func (s *Service) Run(ctx context.Context) error {
+	defer s.hub.Close()
 	return s.client.Run(ctx, func(ctx context.Context) error {
 		st, err := s.client.Auth().Status(ctx)
 		if err != nil {
@@ -120,10 +146,18 @@ func (s *Service) Run(ctx context.Context) error {
 			s.state = StateLoggedOut
 		}
 		s.mu.Unlock()
+
+		s.updMu.Lock()
+		s.runCtx = ctx
+		s.updMu.Unlock()
+		if st.Authorized {
+			s.startUpdates(st.User.ID)
+		}
 		close(s.ready)
 		s.log.Info("telegram connected", "authorized", st.Authorized)
 
 		<-ctx.Done()
+		s.stopUpdates()
 		return nil
 	})
 }
@@ -217,6 +251,7 @@ func (s *Service) login(tokenShown chan struct{}) {
 	}
 	s.state, s.self = StateAuthorized, newUser(u)
 	s.rememberUser(u)
+	s.startUpdates(u.ID)
 	s.log.Info("telegram login succeeded", "user_id", u.ID)
 }
 
@@ -266,6 +301,7 @@ func (s *Service) Logout(ctx context.Context) error {
 	if _, err := s.client.API().AuthLogOut(ctx); err != nil {
 		return fmt.Errorf("log out: %w", err)
 	}
+	s.stopUpdates()
 	s.mu.Lock()
 	s.state, s.self, s.lastErr = StateLoggedOut, nil, ""
 	s.mu.Unlock()
@@ -324,11 +360,23 @@ func (s *Service) rememberUser(u *tg.User) {
 	if u == nil {
 		return
 	}
-	if hash, ok := u.GetAccessHash(); ok {
-		s.peersMu.Lock()
-		s.peers[u.ID] = hash
-		s.peersMu.Unlock()
+	hash, ok := u.GetAccessHash()
+	if !ok || u.Min {
+		return // min users carry a hash that only works in their original context
 	}
+	s.peersMu.Lock()
+	s.peers[u.ID] = knownPeer{hash: hash, user: newUser(u)}
+	s.peersMu.Unlock()
+}
+
+// knownUser returns what is known about a user, at least the ID.
+func (s *Service) knownUser(id int64) *User {
+	s.peersMu.RLock()
+	defer s.peersMu.RUnlock()
+	if p, ok := s.peers[id]; ok && p.user != nil {
+		return p.user
+	}
+	return &User{ID: id}
 }
 
 func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
@@ -436,7 +484,7 @@ func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
 	if err := s.authorized(); err != nil {
 		return 0, err
 	}
-	input, _, err := s.resolvePeer(ctx, peer)
+	input, userID, err := s.resolvePeer(ctx, peer)
 	if err != nil {
 		return 0, err
 	}
@@ -446,6 +494,7 @@ func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
 	}
 	switch u := upd.(type) {
 	case *tg.UpdateShortSentMessage:
+		s.publishSent(userID, u, text)
 		return u.ID, nil
 	case *tg.Updates:
 		for _, x := range u.Updates {
@@ -457,7 +506,7 @@ func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
 	return 0, nil
 }
 
-// resolvePeer accepts a numeric user ID or a @username.
+// resolvePeer accepts a numeric user ID, a @username or a +phone number.
 func (s *Service) resolvePeer(ctx context.Context, peer string) (tg.InputPeerClass, int64, error) {
 	peer = strings.TrimSpace(peer)
 	if id, err := strconv.ParseInt(peer, 10, 64); err == nil {
@@ -471,7 +520,26 @@ func (s *Service) resolvePeer(ctx context.Context, peer string) (tg.InputPeerCla
 		if p, ok := s.cachedPeer(id); ok {
 			return p, id, nil
 		}
-		return nil, 0, fmt.Errorf("%w: user %d is not in recent dialogs; use @username", ErrPeerNotFound, id)
+		return nil, 0, fmt.Errorf("%w: user %d is not in recent dialogs; use @username or +phone", ErrPeerNotFound, id)
+	}
+
+	if strings.HasPrefix(peer, "+") {
+		phone := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, peer)
+		// Finds the user only if they are in your contacts or their privacy
+		// settings let anyone find them by number. Telegram rate-limits this.
+		res, err := s.client.API().ContactsResolvePhone(ctx, phone)
+		if tgerr.Is(err, "PHONE_NOT_OCCUPIED", "PHONE_NUMBER_INVALID") {
+			return nil, 0, fmt.Errorf("%w: %s", ErrPeerNotFound, peer)
+		}
+		if err != nil {
+			return nil, 0, fmt.Errorf("resolve phone: %w", err)
+		}
+		return s.fromResolved(res, peer)
 	}
 
 	username := strings.TrimPrefix(peer, "@")
@@ -482,9 +550,13 @@ func (s *Service) resolvePeer(ctx context.Context, peer string) (tg.InputPeerCla
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve username: %w", err)
 	}
+	return s.fromResolved(res, "@"+username)
+}
+
+func (s *Service) fromResolved(res *tg.ContactsResolvedPeer, label string) (tg.InputPeerClass, int64, error) {
 	p, ok := res.Peer.(*tg.PeerUser)
 	if !ok {
-		return nil, 0, fmt.Errorf("%w: @%s is not a user", ErrPeerNotFound, username)
+		return nil, 0, fmt.Errorf("%w: %s is not a user", ErrPeerNotFound, label)
 	}
 	for _, uc := range res.Users {
 		if u, ok := uc.(*tg.User); ok {
@@ -494,15 +566,15 @@ func (s *Service) resolvePeer(ctx context.Context, peer string) (tg.InputPeerCla
 	if ip, ok := s.cachedPeer(p.UserID); ok {
 		return ip, p.UserID, nil
 	}
-	return nil, 0, fmt.Errorf("%w: @%s", ErrPeerNotFound, username)
+	return nil, 0, fmt.Errorf("%w: %s", ErrPeerNotFound, label)
 }
 
 func (s *Service) cachedPeer(id int64) (tg.InputPeerClass, bool) {
 	s.peersMu.RLock()
 	defer s.peersMu.RUnlock()
-	hash, ok := s.peers[id]
+	p, ok := s.peers[id]
 	if !ok {
 		return nil, false
 	}
-	return &tg.InputPeerUser{UserID: id, AccessHash: hash}, true
+	return &tg.InputPeerUser{UserID: id, AccessHash: p.hash}, true
 }

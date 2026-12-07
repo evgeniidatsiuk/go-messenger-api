@@ -5,6 +5,11 @@ HTTP gateway for personal messenger accounts (Telegram now, WhatsApp next).
 
 Run it: `go run .` → `http://localhost:8080/posts`
 
+API docs: `http://localhost:8080/api/docs` (Swagger UI; spec at
+[`internal/docs/openapi.yaml`](internal/docs/openapi.yaml), served at
+`/api/docs/openapi.yaml`). A test fails if a route is added without being
+documented.
+
 ## Telegram
 
 Exposes **your own Telegram account** (not a bot) over HTTP via MTProto
@@ -53,20 +58,61 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `GET` | `/telegram/dialogs?limit=50` | Recent private chats (limit 1–100) |
 | `GET` | `/telegram/dialogs/:peer/messages?limit=50&before_id=0` | Message history, newest first |
 | `POST` | `/telegram/dialogs/:peer/messages` | Send `{"text": "..."}` (max 4096 chars) |
+| `POST` | `/telegram/webhooks` | Subscribe: `{"url": "https://...", "peer": "+380..."}`; returns the signing `secret` once |
+| `GET` | `/telegram/webhooks` | List subscriptions with delivered / failed / dropped counters |
+| `DELETE` | `/telegram/webhooks/:id` | Unsubscribe |
 
-`:peer` is a numeric user ID (from `/dialogs`) or a `@username`.
+`:peer` is a numeric user ID (from `/dialogs`), a `@username` or a `+phone`
+number. A phone number resolves only if the person is in your contacts or
+lets anyone find them by number, and Telegram rate-limits these lookups.
 
 ```sh
 curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
      -d '{"text":"hello"}' localhost:8080/telegram/dialogs/@durov/messages
 ```
 
+### Webhooks
+
+The API is a pure proxy ("open messaging"): it stores nothing besides the
+session file. Subscriptions live in memory and are lost on restart, so
+subscribers should re-register on startup.
+
+Subscribe to one chat (`peer` as above) or to every private chat (`"*"` or
+omitted). Each new message, incoming or outgoing, including those sent from
+your phone, is POSTed as:
+
+```json
+{
+  "id": "6f1c…",
+  "type": "message.new",
+  "subscription_id": "b2e4…",
+  "peer": {"id": 42, "first_name": "Ann", "phone": "380…"},
+  "message": {"id": 1234, "from_id": 42, "outgoing": false, "text": "hi", "date": "2026-12-07T10:00:00Z"}
+}
+```
+
+with headers `X-Webhook-Id`, `X-Webhook-Timestamp` and
+`X-Webhook-Signature: sha256=<hex HMAC-SHA256 of "timestamp.body" under the secret>`.
+Verify the signature, reject old timestamps, and deduplicate on `id`.
+
+Delivery: per-subscriber queue (256 events, then drops), order preserved,
+10 s timeout, up to 3 retries (1 s, 2 s, 4 s) on network errors, 5xx, 408 and
+429. Other 4xx answers and redirects are not retried. To reply, call
+`POST /telegram/dialogs/:peer/messages`.
+
+```sh
+curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
+     -d '{"url":"https://example.com/hook","peer":"+380501234567"}' \
+     localhost:8080/telegram/webhooks
+```
+
 ### Messenger roadmap
 
-- [ ] Address peers by phone number (`contacts.resolvePhone`; only works when the person's privacy settings allow it or they are in your contacts)
-- [ ] Receive messages in real time: handle `UpdateNewMessage` in the update dispatcher and publish to an internal pub/sub hub
-- [ ] Webhooks: `POST/GET/DELETE /telegram/webhooks` to subscribe a URL to one peer (phone, ID or username); HMAC-signed deliveries (`X-Signature`), retries with backoff, per-subscriber queue so a slow endpoint cannot block others
-- [ ] Persist subscriptions (JSON file first, the DB from milestone 4 later)
+- [x] Address peers by phone number (`contacts.resolvePhone`; only works when the person's privacy settings allow it or they are in your contacts)
+- [x] Receive messages in real time: gotd updates manager → `UpdateNewMessage` → in-memory pub/sub hub
+- [x] Webhooks: subscribe a URL to one peer or all chats; HMAC-signed deliveries, retries with backoff, per-subscriber queue so a slow endpoint cannot block others
+- [ ] Per-app API tokens with scopes (which peers, read and/or send), like open-banking consents
+- [ ] Optionally persist subscriptions (deliberately in-memory for now)
 - [ ] SSE/WebSocket stream as an alternative to webhooks for browser clients
 - [ ] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow): same QR-login model and route shape under `/whatsapp`. Unofficial, so use a number you can afford to have banned
 - [ ] Extract a common `Messenger` interface once two implementations exist (not before)

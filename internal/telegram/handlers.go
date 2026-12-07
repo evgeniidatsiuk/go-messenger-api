@@ -33,6 +33,10 @@ func (s *Service) RegisterRoutes(r gin.IRouter, apiToken string) {
 	api.GET("/dialogs", s.listDialogs)
 	api.GET("/dialogs/:peer/messages", s.listMessages)
 	api.POST("/dialogs/:peer/messages", s.sendMessage)
+
+	api.POST("/webhooks", s.createWebhook)
+	api.GET("/webhooks", s.listWebhooks)
+	api.DELETE("/webhooks/:id", s.deleteWebhook)
 }
 
 func (s *Service) requireToken(token string) gin.HandlerFunc {
@@ -62,8 +66,12 @@ func writeError(c *gin.Context, err error) {
 		status = http.StatusConflict
 	case errors.Is(err, auth.ErrPasswordInvalid):
 		status = http.StatusUnprocessableEntity
-	case errors.Is(err, ErrPeerNotFound):
+	case errors.Is(err, ErrPeerNotFound), errors.Is(err, ErrSubscriptionNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, ErrInvalidWebhookURL):
+		status = http.StatusBadRequest
+	case errors.Is(err, ErrTooManySubscriptions):
+		status = http.StatusConflict
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusGatewayTimeout
 	}
@@ -180,6 +188,33 @@ func (s *Service) sendMessage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"id": id})
+}
+
+func (s *Service) createWebhook(c *gin.Context) {
+	var body struct {
+		URL  string `json:"url" binding:"required,max=2048"`
+		Peer string `json:"peer" binding:"max=64"` // ID, @username, +phone; empty or "*" for all chats
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	sub, err := s.Subscribe(c.Request.Context(), body.URL, body.Peer)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusCreated, sub)
+}
+
+func (s *Service) listWebhooks(c *gin.Context) { c.JSON(http.StatusOK, s.Subscriptions()) }
+
+func (s *Service) deleteWebhook(c *gin.Context) {
+	if err := s.Unsubscribe(c.Param("id")); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func (s *Service) loginPage(c *gin.Context) {

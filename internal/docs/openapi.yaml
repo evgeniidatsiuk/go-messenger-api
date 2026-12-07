@@ -1,0 +1,509 @@
+openapi: 3.1.0
+info:
+  title: go-messenger-api
+  version: 0.1.0
+  summary: Open messaging gateway for personal messenger accounts.
+  description: |
+    Exposes your own messenger account (Telegram today) over a plain HTTP API:
+    read and send direct messages, and receive new messages in real time via
+    signed webhooks.
+
+    The API is a **pure proxy**: it stores nothing besides the Telegram session
+    file. Webhook subscriptions live in memory and are lost on restart.
+
+    The `/posts` routes are the original learning sample and unrelated to messaging.
+  license:
+    name: Unlicensed
+servers:
+  - url: http://localhost:8080
+    description: Local
+tags:
+  - name: Telegram login
+    description: One-time QR-code login. The session is saved and reused on restart.
+  - name: Telegram messages
+    description: Direct (private) chats only; groups and channels are skipped.
+  - name: Telegram webhooks
+    description: Real-time delivery of new messages to your HTTP endpoint.
+  - name: Posts
+    description: Sample blog API.
+security:
+  - bearerAuth: []
+
+paths:
+  /telegram/login:
+    get:
+      tags: [Telegram login]
+      summary: Login page
+      description: Browser page that shows the QR code and asks for the 2FA password when needed. Pass the token as a query parameter.
+      operationId: telegramLoginPage
+      security:
+        - bearerAuth: []
+        - tokenQuery: []
+      responses:
+        '200':
+          description: HTML page.
+          content:
+            text/html:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /telegram/login/status:
+    get:
+      tags: [Telegram login]
+      summary: Get login state
+      operationId: telegramLoginStatus
+      responses:
+        '200':
+          description: Current state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /telegram/login/qr:
+    post:
+      tags: [Telegram login]
+      summary: Start a QR login
+      description: |
+        Idempotent. Waits up to 10 s for the first QR token. Scan it in
+        Telegram → Settings → Devices → Link Desktop Device, then poll
+        `/telegram/login/status`. A login attempt times out after 5 minutes.
+      operationId: telegramStartLogin
+      responses:
+        '202':
+          description: Login started (or already running / already authorized).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/login/qr.png:
+    get:
+      tags: [Telegram login]
+      summary: Current QR code
+      operationId: telegramQRImage
+      responses:
+        '200':
+          description: QR code image. Not cached; it rotates about every 30 s.
+          content:
+            image/png:
+              schema: { type: string, contentMediaType: image/png }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /telegram/login/password:
+    post:
+      tags: [Telegram login]
+      summary: Submit 2FA password
+      description: Only valid while the state is `password_needed`. A wrong password can be retried.
+      operationId: telegramSubmitPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password }
+      responses:
+        '200':
+          description: Password accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: No login is waiting for a password.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Wrong password.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '504': { $ref: '#/components/responses/Timeout' }
+
+  /telegram/logout:
+    post:
+      tags: [Telegram login]
+      summary: Log out
+      description: Terminates the session on Telegram's side and stops live updates.
+      operationId: telegramLogout
+      responses:
+        '204': { description: Logged out. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/dialogs:
+    get:
+      tags: [Telegram messages]
+      summary: List private chats
+      operationId: telegramListDialogs
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Most recent private chats.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Dialog' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/dialogs/{peer}/messages:
+    parameters:
+      - $ref: '#/components/parameters/Peer'
+    get:
+      tags: [Telegram messages]
+      summary: Message history
+      description: Newest first. Page backwards by passing the smallest `id` of the previous page as `before_id`.
+      operationId: telegramListMessages
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - name: before_id
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: Return messages older than this ID. `0` starts from the newest.
+      responses:
+        '200':
+          description: Messages.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Message' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+    post:
+      tags: [Telegram messages]
+      summary: Send a message
+      description: Webhook subscribers of this peer also receive the sent message as a `message.new` event.
+      operationId: telegramSendMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 4096 }
+            example: { text: hello }
+      responses:
+        '201':
+          description: Sent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: integer, description: 'New message ID, or 0 when Telegram did not report it.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/webhooks:
+    post:
+      tags: [Telegram webhooks]
+      summary: Subscribe
+      description: |
+        Registers a URL for new messages of one peer, or of every private chat
+        when `peer` is `*` or omitted. The response carries the signing
+        `secret`; it is not shown again. At most 100 subscriptions.
+        See the `message.new` webhook for the payload and signature.
+      operationId: telegramCreateWebhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, maxLength: 2048, description: 'Absolute http(s) URL.' }
+                peer: { type: string, maxLength: 64, default: '*', description: 'User ID, `@username`, `+phone`, or `*` for all private chats.' }
+            example: { url: 'https://example.com/hook', peer: '+380501234567' }
+      responses:
+        '201':
+          description: Subscribed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Subscription limit reached.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+    get:
+      tags: [Telegram webhooks]
+      summary: List subscriptions
+      description: Oldest first, without secrets.
+      operationId: telegramListWebhooks
+      responses:
+        '200':
+          description: Subscriptions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Subscription' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /telegram/webhooks/{id}:
+    delete:
+      tags: [Telegram webhooks]
+      summary: Unsubscribe
+      operationId: telegramDeleteWebhook
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Removed. An in-flight delivery is cancelled. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /posts:
+    get:
+      tags: [Posts]
+      summary: List posts
+      operationId: listPosts
+      security: []
+      responses:
+        '200':
+          description: All posts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Post' }
+    post:
+      tags: [Posts]
+      summary: Create a post
+      operationId: createPost
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                author: { type: string }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /posts/{id}:
+    get:
+      tags: [Posts]
+      summary: Get a post
+      operationId: getPost
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The post.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+webhooks:
+  message.new:
+    post:
+      tags: [Telegram webhooks]
+      summary: New message
+      description: |
+        Sent to each matching subscription for every new private message:
+        incoming, sent from another device, or sent through this API.
+
+        **Verify** the request: compute the hex HMAC-SHA256 of
+        `"{X-Webhook-Timestamp}.{raw body}"` with the subscription secret, compare it
+        in constant time with `X-Webhook-Signature` (after the `sha256=` prefix),
+        and reject timestamps older than a few minutes.
+
+        **Delivery:** in order per subscription; 10 s timeout; up to 3 retries
+        (1 s, 2 s, 4 s) on network errors, 5xx, 408 and 429. Other 3xx/4xx are
+        not retried. When a subscription's queue (256 events) is full, new
+        events are dropped and counted. Deduplicate on `id`.
+      operationId: onTelegramMessageNew
+      security: []
+      parameters:
+        - { name: X-Webhook-Id, in: header, required: true, schema: { type: string, format: uuid }, description: Event ID; equals the body `id`. }
+        - { name: X-Webhook-Timestamp, in: header, required: true, schema: { type: string, example: '1765101600' }, description: Unix seconds when this attempt was signed. }
+        - { name: X-Webhook-Signature, in: header, required: true, schema: { type: string, example: 'sha256=5d41402abc4b2a76b9719d911017c592…' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Event' }
+      responses:
+        '2XX': { description: Accepted. Any 2xx counts as delivered. }
+        '4XX': { description: Not retried (except 408 and 429). }
+        '5XX': { description: Retried. }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The `TELEGRAM_API_TOKEN` value. Required on all `/telegram` routes when the variable is set.
+    tokenQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: Same token as a query parameter, for links opened in a browser.
+
+  parameters:
+    Peer:
+      name: peer
+      in: path
+      required: true
+      description: Numeric user ID (from `/telegram/dialogs`), `@username`, or `+phone`. A phone resolves only if the person is in your contacts or lets anyone find them by number; Telegram rate-limits these lookups.
+      schema: { type: string }
+      examples:
+        id: { value: '123456789' }
+        username: { value: '@durov' }
+        phone: { value: '+380501234567' }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+
+  responses:
+    BadRequest:
+      description: Invalid input.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Unauthorized:
+      description: Missing or invalid API token, or Telegram is not logged in.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotFound:
+      description: Peer, subscription or resource not found.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Upstream:
+      description: The Telegram call failed.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    NotReady:
+      description: The Telegram client is still connecting.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    Timeout:
+      description: The Telegram call timed out.
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [message]
+      properties:
+        message: { type: string }
+
+    LoginStatus:
+      type: object
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [connecting, logged_out, waiting_scan, password_needed, authorized, failed]
+        qr_url: { type: string, description: 'tg://login URL; present while waiting_scan.' }
+        qr_expires: { type: string, format: date-time }
+        error: { type: string, description: Reason of the last failure. }
+        user: { $ref: '#/components/schemas/User' }
+
+    User:
+      type: object
+      required: [id]
+      properties:
+        id: { type: integer, format: int64 }
+        first_name: { type: string }
+        last_name: { type: string }
+        username: { type: string }
+        phone: { type: string, description: 'Digits without "+"; only when visible to you.' }
+        bot: { type: boolean }
+
+    Message:
+      type: object
+      required: [id, from_id, outgoing, text, date]
+      properties:
+        id: { type: integer }
+        from_id: { type: integer, format: int64 }
+        outgoing: { type: boolean }
+        text: { type: string, description: Empty for media without a caption. }
+        date: { type: string, format: date-time }
+
+    Dialog:
+      type: object
+      required: [user, unread_count]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        unread_count: { type: integer }
+        last_message: { $ref: '#/components/schemas/Message' }
+
+    Subscription:
+      type: object
+      required: [id, url, created_at, delivered, failed, dropped]
+      properties:
+        id: { type: string, format: uuid }
+        url: { type: string, format: uri }
+        peer: { type: string, description: 'As given when subscribing; `*` for all chats.' }
+        peer_id: { type: integer, format: int64, description: Resolved user ID; absent for all chats. }
+        secret: { type: string, description: 'Hex HMAC key; returned only by the create call.' }
+        created_at: { type: string, format: date-time }
+        delivered: { type: integer }
+        failed: { type: integer, description: Events given up on after all retries. }
+        dropped: { type: integer, description: Events dropped because the queue was full. }
+
+    Event:
+      type: object
+      required: [id, type, subscription_id, peer, message]
+      properties:
+        id: { type: string, format: uuid, description: Same for every subscriber of one message. }
+        type: { type: string, const: message.new }
+        subscription_id: { type: string, format: uuid }
+        peer: { $ref: '#/components/schemas/User' }
+        message: { $ref: '#/components/schemas/Message' }
+      example:
+        id: 6f1c2a9e-3b1d-4c55-9a51-0d7f3e2b8c11
+        type: message.new
+        subscription_id: b2e4d0c7-8f2a-4b6e-a1d3-5c9e7f0a2b44
+        peer: { id: 42, first_name: Ann, phone: '380501234567' }
+        message: { id: 1234, from_id: 42, outgoing: false, text: hi, date: '2026-12-07T10:00:00Z' }
+
+    Post:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        author: { type: string }
+        created_at: { type: string, format: date-time }
