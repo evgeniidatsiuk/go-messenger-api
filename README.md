@@ -112,121 +112,120 @@ curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
 
 ### Messenger roadmap
 
+Done so far:
+
 - [x] Address peers by phone number (`contacts.resolvePhone`; only works when the person's privacy settings allow it or they are in your contacts)
 - [x] Receive messages in real time: gotd updates manager → `UpdateNewMessage` → in-memory pub/sub hub
 - [x] Webhooks: subscribe a URL to one peer or all chats; HMAC-signed deliveries, retries with backoff, per-subscriber queue so a slow endpoint cannot block others
-- [ ] Per-app API tokens with scopes (which peers, read and/or send), like open-banking consents
-- [ ] Optionally persist subscriptions (deliberately in-memory for now)
-- [ ] SSE/WebSocket stream as an alternative to webhooks for browser clients
-- [ ] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow): same QR-login model and route shape under `/whatsapp`. Unofficial, so use a number you can afford to have banned
-- [ ] Extract a common `Messenger` interface once two implementations exist (not before)
+- [x] Media metadata on messages; the Telegram service chat (login codes) is never exposed
+
+What comes next (scoped tokens, SSE, WhatsApp, …) is in the roadmap below.
 
 ## Roadmap
 
 The tasks skip language basics and target what separates a Go mid/senior from
 a senior in another language: concurrency, `context`, error design, small
-interfaces, the standard library, and profiling. Each milestone ends in
-something you can demo or measure. Do them in order; later ones build on
-earlier ones.
+interfaces, the standard library, and profiling. Each one is grounded in this
+gateway, so it ends in something you can demo or measure. Do the milestones in
+order; later ones build on earlier ones. Ticked items are already in the code:
+read them as worked examples.
 
 ### 0. Fix what is already here
 
-- [x] Run `gofmt` (the file uses spaces; Go uses tabs) and set up format-on-save
-- [x] Run `go mod tidy`: gin is marked `// indirect` although it is imported directly, and `go.sum` is not committed
-- [x] `addPost` returns silently on a bad body. Return a 400 with a JSON error
-- [ ] `posts` is a global slice mutated from concurrent handlers. Prove the data race with `go run -race .` and a parallel load (`hey` or `vegeta`), then fix it with `sync.RWMutex`
-- [x] Check the error from `router.Run`
-- [x] Make `CreatedAt` a `time.Time` and generate `ID` on the server (UUID)
+- [x] `gofmt`, `go mod tidy`, commit `go.sum`
+- [x] The server ignored Ctrl+C because `router.Run` never returned; now an `http.Server` shuts down on the signal
+- [ ] Prove there are no data races: `go run -race .`, then load `POST /telegram/dialogs/:peer/messages` with `hey` while chatting from your phone and subscribing/unsubscribing webhooks
+- [ ] The access-hash cache (`Service.peers`) grows forever. Bound it (LRU) or write down why it does not matter
+- [ ] Load `.env` explicitly at startup instead of relying on the shell, and fail fast on a malformed `TELEGRAM_APP_ID` instead of silently disabling Telegram
 
 ### 1. Project structure and idiomatic design
 
-- [ ] Split into `cmd/api/main.go` and `internal/{post,http,storage}`. No `utils`, `models` or `helpers` packages
-- [ ] Define a `PostStore` interface **in the package that consumes it**, not next to the implementation (the opposite of the Java habit)
-- [ ] Constructor injection by hand, no DI framework: `NewServer(store, logger)`
-- [ ] No global state: everything hangs off a struct built in `main`
-- [ ] Config from environment variables into a typed struct, validated at startup
+- [ ] Move `main.go` to `cmd/api/main.go`; keep `internal/telegram`, extract the hub into a messenger-agnostic `internal/webhook`. No `utils`, `models` or `helpers` packages
+- [ ] Handlers depend on small interfaces **declared next to the handlers** (`MessageSender`, `DialogLister`), not on `*telegram.Service` (the opposite of the Java habit)
+- [ ] Constructor injection by hand, no DI framework: `NewServer(cfg, telegram, hub, logger)`
+- [ ] Config from environment variables into a typed struct (`Addr`, `Telegram{AppID, AppHash, SessionPath, APIToken}`), validated at startup
 - [ ] Add `golangci-lint` with `errcheck`, `govet`, `staticcheck`, `revive`, and a `Makefile` or `Taskfile`
 
 ### 2. Errors
 
-- [ ] Sentinel errors (`ErrNotFound`) and a typed error (`ValidationError` with fields)
-- [ ] Wrap with `fmt.Errorf("...: %w", err)`; inspect with `errors.Is` / `errors.As`
-- [ ] One place that maps domain errors to HTTP status codes; handlers never choose a status for an error themselves
-- [ ] Consistent error response body (RFC 9457 problem details)
+- [x] Sentinel errors (`ErrPeerNotFound`, `ErrNotAuthorized`, …) wrapped with `%w` and inspected with `errors.Is`
+- [x] One place maps domain errors to HTTP status codes (`writeError`)
+- [ ] A typed error for Telegram rate limits: `FloodWaitError{RetryAfter}` (from `tgerr.AsFloodWait`), mapped to 429 with a `Retry-After` header via `errors.As`
+- [ ] Consistent error response body (RFC 9457 problem details), reflected in `openapi.yaml`
 - [ ] Recovery middleware that logs the panic with a stack trace and returns 500
 
 ### 3. HTTP done properly
 
-- [ ] Full CRUD plus `PATCH`, with request validation
-- [ ] Cursor pagination, filtering by author, sorting
-- [ ] Your own middleware: request ID, structured access log (`log/slog`), timeout, CORS
-- [ ] Explicit `http.Server` with `ReadTimeout`, `WriteTimeout`, `IdleTimeout` (the defaults are infinite)
-- [ ] Graceful shutdown: `signal.NotifyContext` + `server.Shutdown(ctx)`, draining in-flight requests
-- [ ] Rewrite the router on plain `net/http` (`mux.HandleFunc("GET /posts/{id}", ...)`) on a branch. Decide whether gin still earns its place
+- [x] Explicit `http.Server` with `ReadHeaderTimeout`, `WriteTimeout`, `IdleTimeout` and graceful shutdown that also waits for the Telegram client
+- [ ] Opaque cursor pagination for history and dialogs instead of `before_id`
+- [ ] Your own middleware: request ID, structured access log (`log/slog`), per-request timeout, CORS for the docs page
+- [ ] `Idempotency-Key` on `POST …/messages` (in-memory, with TTL) so a client retry does not send the message twice
+- [ ] Rewrite the router on plain `net/http` (`mux.HandleFunc("POST /telegram/dialogs/{peer}/messages", ...)`) on a branch. Decide whether gin still earns its place
 
-### 4. Persistence
+### 4. Persistence (optional: the core stays a proxy)
 
-- [ ] PostgreSQL with `pgx` and hand-written SQL, or `sqlc`. Skip ORMs for now
+- [ ] A `SessionStore` interface; encrypt the session file at rest (AES-GCM, key from env)
+- [ ] PostgreSQL with `pgx` and hand-written SQL or `sqlc`, behind a flag: subscriptions and a delivery log. Skip ORMs
 - [ ] Migrations with `goose` or `golang-migrate`
 - [ ] Pass `context.Context` through every layer down to the query. Verify a cancelled request cancels its query
-- [ ] Tune the connection pool (`MaxConns`, lifetimes) and watch it under load
-- [ ] Transactions through a `WithTx(ctx, func(tx) error)` helper
-- [ ] Add `Author` and `Comment` entities; solve the N+1 on `GET /posts?include=comments`
-- [ ] Keep the in-memory store as a second `PostStore` implementation
+- [ ] Keep the in-memory store as a second implementation of the same interface
 - [ ] `docker-compose.yml` for local dependencies
 
 ### 5. Testing
 
-- [ ] Table-driven tests with `t.Run` subtests and `t.Parallel()`
-- [ ] Handler tests with `httptest.NewRecorder` and `httptest.NewServer`
-- [ ] Hand-written fakes for `PostStore`. No mocking framework
-- [ ] Integration tests against real Postgres with `testcontainers-go`, behind a build tag
-- [ ] One contract test suite run against both store implementations
-- [ ] A fuzz test (`func FuzzXxx`) for slug generation or the pagination cursor parser
+- [x] Table-driven tests with `t.Run` subtests and `t.Parallel()` (media mapping, webhook retries)
+- [x] `httptest.NewServer` as a fake webhook receiver
+- [x] A test that keeps `openapi.yaml` in sync with the registered routes
+- [ ] A hand-written fake for the Telegram calls the service makes (dialogs, history, send, resolve), so every handler is testable without the network. No mocking framework
+- [ ] Handler tests with `httptest.NewRecorder` for every route, including missing or wrong tokens
+- [ ] A fuzz test (`func FuzzXxx`) for peer parsing and phone normalization
+- [ ] Integration tests against Telegram's test DC, behind a build tag
 - [ ] `go test -race -cover ./...` in CI (GitHub Actions)
 
 ### 6. Concurrency (the core of the gap)
 
-- [ ] Background worker pool: on post creation, enqueue jobs (render markdown, compute reading time, send a webhook) to a bounded channel consumed by N goroutines
-- [ ] Shut the pool down cleanly: stop accepting, drain, wait with `sync.WaitGroup`, give up when the context deadline hits
-- [ ] `GET /posts/:id/summary` that fans out to three sources concurrently with `errgroup.WithContext`; the first error cancels the others
-- [ ] Per-client rate limiter middleware: write a token bucket yourself, then compare with `golang.org/x/time/rate`
-- [ ] In-memory cache with TTL in front of the store; prevent cache stampede with `singleflight`
-- [ ] Server-Sent Events endpoint streaming new posts: a pub/sub hub with one goroutine per subscriber and slow-consumer handling
-- [ ] Deliberately write a goroutine leak, detect it with `goleak` and `pprof`'s goroutine profile, fix it
-- [ ] Solve one problem three ways (mutex, channel, `sync/atomic`) and benchmark them
+- [x] One goroutine and bounded queue per webhook subscriber; full queue drops and counts instead of blocking the update loop
+- [x] Clean stop: cancel, let in-flight deliveries end, wait for every goroutine (`Hub.Close`, `Unsubscribe`)
+- [ ] Cap total outgoing deliveries across subscribers with a semaphore or worker pool
+- [ ] `GET /telegram/events`: a Server-Sent Events stream on the same hub, with slow-consumer handling
+- [ ] Per-token rate limiter on sending: write a token bucket yourself, then compare with `golang.org/x/time/rate`; honour Telegram's `FLOOD_WAIT`
+- [ ] Peer resolution cache with TTL; collapse concurrent lookups of the same `@username` / `+phone` with `singleflight`
+- [ ] `GET /telegram/dialogs?include=last_messages` that fetches history for N chats concurrently with `errgroup.WithContext` and a limit; the first error cancels the rest
+- [ ] Deliberately leak a goroutine in the hub, detect it with `goleak` and the `pprof` goroutine profile, fix it
+- [ ] `Publish` three ways (RWMutex, channel-owned map, `atomic.Pointer` to an immutable subscriber slice) and benchmark them
 
 ### 7. Performance and runtime internals
 
-- [ ] Benchmarks with `testing.B`, compared with `benchstat`
-- [ ] Expose `net/http/pprof` on a separate internal port; take CPU and heap profiles under load and fix the top hotspot
-- [ ] Read escape analysis output (`go build -gcflags=-m`) and remove one heap allocation from a hot path
-- [ ] Reduce allocations in JSON encoding with `sync.Pool`; measure before and after
+- [ ] Benchmarks with `testing.B` for `Publish` and event encoding, compared with `benchstat`
+- [ ] A fake update source pumping thousands of messages per second; profile with `net/http/pprof` on a separate internal port and fix the top hotspot
+- [ ] Read escape analysis output (`go build -gcflags=-m`) and remove one heap allocation from the delivery path
+- [ ] Reuse JSON buffers with `sync.Pool`; measure before and after
 - [ ] Capture an execution trace (`go tool trace`) and find a scheduler or GC pause
 - [ ] Experiment with `GOGC` and `GOMEMLIMIT` under load
 
-### 8. Auth and security
+### 8. Auth and security (the "open messaging" part)
 
-- [ ] Users with `bcrypt`/`argon2id` password hashes, JWT access tokens plus rotating refresh tokens
-- [ ] Auth middleware that puts the user in `context` under an unexported key type
-- [ ] Authorization: only the author edits or deletes a post
+- [ ] Per-app API tokens with scopes (which peers, read and/or send), like open-banking consents; store only token hashes
+- [ ] Auth middleware that puts the app identity in `context` under an unexported key type; handlers enforce scopes
+- [ ] SSRF protection for webhook URLs: refuse loopback and private addresses at dial time (a custom `net.Dialer` `Control` func), unless allowed in config
+- [ ] Rotate a subscription's signing secret without downtime (sign with both during a grace period)
 - [ ] Request body size limits, `govulncheck` in CI
 
 ### 9. Observability and operations
 
 - [ ] `log/slog` JSON logs carrying request ID and trace ID
-- [ ] Prometheus metrics: request duration histogram, in-flight gauge, pool stats, queue depth
-- [ ] OpenTelemetry tracing across HTTP → service → DB
-- [ ] `/healthz` (liveness) and `/readyz` (readiness, checks the DB)
-- [ ] Multi-stage Dockerfile ending in `distroless` or `scratch`; static binary with version injected via `-ldflags`
+- [ ] Prometheus metrics: request duration, deliveries by result, queue depth per subscriber, update lag, Telegram RPC duration
+- [ ] OpenTelemetry tracing across HTTP → service → MTProto (gotd supports OTel)
+- [ ] `/healthz` (liveness) and `/readyz` (readiness: Telegram connected and authorized)
+- [ ] Multi-stage Dockerfile ending in `distroless`; static binary with version injected via `-ldflags`; session file on a mounted volume
 
 ### 10. Stretch
 
-- [ ] gRPC API for the same service next to REST (`buf`, interceptors, streaming)
-- [ ] Transactional outbox publishing post events to NATS or Kafka, with an idempotent consumer
-- [ ] Generics: a typed `Cache[K, V]` and a `Paginated[T]` response
-- [ ] Full-text search over posts (Postgres `tsvector`)
-- [ ] A CLI client in `cmd/blogctl` sharing the API types
+- [ ] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow) under `/whatsapp`, same QR-login model. Unofficial, so use a number you can afford to have banned. Only then extract a common `Messenger` interface
+- [ ] gRPC API with a server-streaming `Events` call next to REST (`buf`, interceptors)
+- [ ] Transactional outbox publishing message events to NATS or Kafka, with an idempotent consumer
+- [ ] Generics: `Hub[E any]` shared by messengers, a typed `Cache[K, V]` for peers
+- [ ] A CLI client in `cmd/msgctl` (`send`, `tail` events) sharing the API types
 
 ## Habits to unlearn
 
