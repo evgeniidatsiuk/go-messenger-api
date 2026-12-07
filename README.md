@@ -1,9 +1,9 @@
 # go-messenger-api
 
-A blog API used as a vehicle for learning production-grade Go, growing into an
-HTTP gateway for personal messenger accounts (Telegram now, WhatsApp next).
+An "open messaging" HTTP gateway for personal messenger accounts (Telegram
+now, WhatsApp next), also used as a vehicle for learning production-grade Go.
 
-Run it: `go run .` → `http://localhost:8080/posts`
+Run it: `go run .` → `http://localhost:8080/api/docs`
 
 API docs: `http://localhost:8080/api/docs` (Swagger UI; spec at
 [`internal/docs/openapi.yaml`](internal/docs/openapi.yaml), served at
@@ -63,7 +63,10 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `DELETE` | `/telegram/webhooks/:id` | Unsubscribe |
 
 `:peer` is a numeric user ID (from `/dialogs`), a `@username` or a `+phone`
-number. A phone number resolves only if the person is in your contacts or
+number. The Telegram service chat (777000) carries login codes, so it is never
+listed, read, written to or forwarded. Media messages carry a `media` object
+(`type`: photo, video, voice, sticker, document, …, plus file name, size,
+duration); the caption is in `text`, and files are not downloaded. A phone number resolves only if the person is in your contacts or
 lets anyone find them by number, and Telegram rate-limits these lookups.
 
 ```sh
@@ -87,7 +90,8 @@ your phone, is POSTed as:
   "type": "message.new",
   "subscription_id": "b2e4…",
   "peer": {"id": 42, "first_name": "Ann", "phone": "380…"},
-  "message": {"id": 1234, "from_id": 42, "outgoing": false, "text": "hi", "date": "2026-12-07T10:00:00Z"}
+  "message": {"id": 1234, "from_id": 42, "outgoing": false, "text": "look", "date": "2026-12-07T10:00:00Z",
+              "media": {"type": "photo"}}
 }
 ```
 

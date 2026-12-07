@@ -55,6 +55,10 @@ var (
 	ErrPeerNotFound   = errors.New("peer not found")
 )
 
+// serviceUserID is Telegram's own account. Its chat carries login codes, so
+// it is never listed, read, written to or forwarded to webhooks.
+const serviceUserID = 777000
+
 // Status is a snapshot of the login flow.
 type Status struct {
 	State     LoginState `json:"state"`
@@ -352,8 +356,9 @@ type Message struct {
 	ID       int       `json:"id"`
 	FromID   int64     `json:"from_id"`
 	Outgoing bool      `json:"outgoing"`
-	Text     string    `json:"text"`
+	Text     string    `json:"text"` // caption, for media
 	Date     time.Time `json:"date"`
+	Media    *Media    `json:"media,omitempty"`
 }
 
 func (s *Service) rememberUser(u *tg.User) {
@@ -380,7 +385,7 @@ func (s *Service) knownUser(id int64) *User {
 }
 
 func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
-	out := Message{ID: m.ID, Outgoing: m.Out, Text: m.Message, Date: time.Unix(int64(m.Date), 0).UTC()}
+	out := Message{ID: m.ID, Outgoing: m.Out, Text: m.Message, Date: time.Unix(int64(m.Date), 0).UTC(), Media: newMedia(m.Media)}
 	switch {
 	case m.Out:
 		s.mu.Lock()
@@ -434,7 +439,7 @@ func (s *Service) Dialogs(ctx context.Context, limit int) ([]Dialog, error) {
 			continue
 		}
 		p, ok := d.Peer.(*tg.PeerUser)
-		if !ok {
+		if !ok || p.UserID == serviceUserID {
 			continue // groups and channels are not direct messages
 		}
 		dlg := Dialog{User: newUser(users[p.UserID]), UnreadCount: d.UnreadCount}
@@ -508,6 +513,14 @@ func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
 
 // resolvePeer accepts a numeric user ID, a @username or a +phone number.
 func (s *Service) resolvePeer(ctx context.Context, peer string) (tg.InputPeerClass, int64, error) {
+	in, id, err := s.lookupPeer(ctx, peer)
+	if err == nil && id == serviceUserID {
+		return nil, 0, fmt.Errorf("%w: the Telegram service chat is not exposed", ErrPeerNotFound)
+	}
+	return in, id, err
+}
+
+func (s *Service) lookupPeer(ctx context.Context, peer string) (tg.InputPeerClass, int64, error) {
 	peer = strings.TrimSpace(peer)
 	if id, err := strconv.ParseInt(peer, 10, 64); err == nil {
 		if p, ok := s.cachedPeer(id); ok {

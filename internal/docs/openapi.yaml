@@ -10,8 +10,6 @@ info:
 
     The API is a **pure proxy**: it stores nothing besides the Telegram session
     file. Webhook subscriptions live in memory and are lost on restart.
-
-    The `/posts` routes are the original learning sample and unrelated to messaging.
   license:
     name: Unlicensed
 servers:
@@ -21,11 +19,9 @@ tags:
   - name: Telegram login
     description: One-time QR-code login. The session is saved and reused on restart.
   - name: Telegram messages
-    description: Direct (private) chats only; groups and channels are skipped.
+    description: Direct (private) chats only; groups and channels are skipped. The Telegram service chat (user 777000, which carries login codes) is never listed, read, written to or forwarded.
   - name: Telegram webhooks
     description: Real-time delivery of new messages to your HTTP endpoint.
-  - name: Posts
-    description: Sample blog API.
 security:
   - bearerAuth: []
 
@@ -284,62 +280,6 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
-  /posts:
-    get:
-      tags: [Posts]
-      summary: List posts
-      operationId: listPosts
-      security: []
-      responses:
-        '200':
-          description: All posts.
-          content:
-            application/json:
-              schema:
-                type: array
-                items: { $ref: '#/components/schemas/Post' }
-    post:
-      tags: [Posts]
-      summary: Create a post
-      operationId: createPost
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                title: { type: string }
-                author: { type: string }
-      responses:
-        '201':
-          description: Created.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Post' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-
-  /posts/{id}:
-    get:
-      tags: [Posts]
-      summary: Get a post
-      operationId: getPost
-      security: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: The post.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Post' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '404': { $ref: '#/components/responses/NotFound' }
-
 webhooks:
   message.new:
     post:
@@ -459,8 +399,23 @@ components:
         id: { type: integer }
         from_id: { type: integer, format: int64 }
         outgoing: { type: boolean }
-        text: { type: string, description: Empty for media without a caption. }
+        text: { type: string, description: 'Text, or the caption of media; empty for media without a caption.' }
         date: { type: string, format: date-time }
+        media: { $ref: '#/components/schemas/Media' }
+
+    Media:
+      type: object
+      description: What the message carries besides text. Absent for plain text and link previews. The file itself is not downloaded.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [photo, video, video_note, animation, voice, audio, sticker, document, location, contact, poll, dice, other]
+        file_name: { type: string }
+        mime_type: { type: string }
+        size: { type: integer, format: int64, description: Bytes. }
+        duration: { type: number, description: Seconds, for audio and video. }
+        emoji: { type: string, description: "Sticker's emoji or dice emoticon." }
 
     Dialog:
       type: object
@@ -498,12 +453,10 @@ components:
         type: message.new
         subscription_id: b2e4d0c7-8f2a-4b6e-a1d3-5c9e7f0a2b44
         peer: { id: 42, first_name: Ann, phone: '380501234567' }
-        message: { id: 1234, from_id: 42, outgoing: false, text: hi, date: '2026-12-07T10:00:00Z' }
-
-    Post:
-      type: object
-      properties:
-        id: { type: string, format: uuid }
-        title: { type: string }
-        author: { type: string }
-        created_at: { type: string, format: date-time }
+        message:
+          id: 1234
+          from_id: 42
+          outgoing: false
+          text: look at this
+          date: '2026-12-07T10:00:00Z'
+          media: { type: photo }

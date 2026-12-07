@@ -15,86 +15,59 @@ import (
 	"github.com/evgeniidatsiuk/go-messenger-api/internal/telegram"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
-// post represents data about a blog post.
-type post struct {
-	ID        uuid.UUID `json:"id"`
-	Title     string    `json:"title"`
-	Author    string    `json:"author"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-// posts slice to seed blog post data.
-var posts = []post{
-	{ID: uuid.New(), Title: "First Post", Author: "Author One", CreatedAt: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC)},
-	{ID: uuid.New(), Title: "Second Post", Author: "Author Two", CreatedAt: time.Now()},
-	{ID: uuid.New(), Title: "Third Post", Author: "Author Three", CreatedAt: time.Now()},
-}
-
-// getPosts responds with the list of all posts as JSON.
-func getPosts(c *gin.Context) {
-	c.IndentedJSON(http.StatusOK, posts)
-}
-
-func addPost(c *gin.Context) {
-	var newPost post
-
-	if err := c.BindJSON(&newPost); err != nil {
-		c.IndentedJSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-
-	newPost.ID = uuid.New()
-	newPost.CreatedAt = time.Now()
-
-	posts = append(posts, newPost)
-	c.IndentedJSON(http.StatusCreated, newPost)
-}
-
-func getPostByID(c *gin.Context) {
-	id, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		c.IndentedJSON(http.StatusBadRequest, gin.H{"message": "invalid UUID"})
-		return
-	}
-
-	for _, p := range posts {
-		if p.ID == id {
-			c.IndentedJSON(http.StatusOK, p)
-			return
-		}
-	}
-
-	c.IndentedJSON(http.StatusNotFound, gin.H{"message": "post not found"})
-}
-
-// main function to set up the router and routes.
+// main wires the router, docs and messenger integrations.
 func main() {
 	router := gin.Default()
-	router.GET("/posts", getPosts)
-	router.GET("/posts/:id", getPostByID)
-	router.POST("/posts", addPost)
 	docs.Register(router)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	setupTelegram(ctx, router)
+	telegramDone := setupTelegram(ctx, router)
 
-	if err := router.Run("localhost:8080"); err != nil {
-		log.Fatal(err)
+	srv := &http.Server{
+		Addr:              "localhost:8080",
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      60 * time.Second, // the 2FA password call may wait up to 30 s
+		IdleTimeout:       2 * time.Minute,
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	log.Printf("listening on http://%s (docs at /api/docs)", srv.Addr)
+
+	select {
+	case err := <-serveErr:
+		log.Fatal(err) // e.g. the port is taken
+	case <-ctx.Done():
+	}
+	stop() // a second Ctrl+C now kills the process immediately
+	log.Println("shutting down")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("http shutdown: %v", err)
+	}
+	select {
+	case <-telegramDone:
+	case <-shutdownCtx.Done():
+		log.Println("telegram did not stop in time")
 	}
 }
 
 // setupTelegram mounts /telegram routes when TELEGRAM_APP_ID and
-// TELEGRAM_APP_HASH are set (get them at https://my.telegram.org).
-func setupTelegram(ctx context.Context, router *gin.Engine) {
+// TELEGRAM_APP_HASH are set (get them at https://my.telegram.org). The
+// returned channel is closed once the client has stopped after ctx ends.
+func setupTelegram(ctx context.Context, router *gin.Engine) <-chan struct{} {
+	done := make(chan struct{})
 	appHash := os.Getenv("TELEGRAM_APP_HASH")
 	appID, err := strconv.Atoi(os.Getenv("TELEGRAM_APP_ID"))
 	if err != nil || appHash == "" {
 		log.Println("telegram disabled: set TELEGRAM_APP_ID and TELEGRAM_APP_HASH to enable it")
-		return
+		close(done)
+		return done
 	}
 	sessionPath := os.Getenv("TELEGRAM_SESSION_PATH")
 	if sessionPath == "" {
@@ -107,9 +80,11 @@ func setupTelegram(ctx context.Context, router *gin.Engine) {
 
 	svc := telegram.New(telegram.Config{AppID: appID, AppHash: appHash, SessionPath: sessionPath}, slog.Default())
 	go func() {
+		defer close(done)
 		if err := svc.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("telegram client stopped: %v", err)
 		}
 	}()
 	svc.RegisterRoutes(router, apiToken)
+	return done
 }

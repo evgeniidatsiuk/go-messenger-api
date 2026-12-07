@@ -61,10 +61,6 @@ func TestSpecCoversRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	Register(r)
-	for _, p := range []string{"/posts", "/posts/:id"} { // posts live in package main
-		r.GET(p, func(*gin.Context) {})
-	}
-	r.POST("/posts", func(*gin.Context) {})
 	telegram.New(telegram.Config{AppID: 1, AppHash: "x", SessionPath: t.TempDir() + "/s.json"},
 		slog.New(slog.DiscardHandler)).RegisterRoutes(r, "token")
 

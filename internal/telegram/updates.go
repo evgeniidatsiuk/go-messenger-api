@@ -62,8 +62,8 @@ func (s *Service) onNewMessage(_ context.Context, e tg.Entities, u *tg.UpdateNew
 		return nil // MessageEmpty stands in for our own sends; Send publishes those
 	}
 	p, ok := m.PeerID.(*tg.PeerUser)
-	if !ok {
-		return nil // groups and channels are not direct messages
+	if !ok || p.UserID == serviceUserID {
+		return nil // groups, channels and login codes are not forwarded
 	}
 	for _, usr := range e.Users {
 		s.rememberUser(usr)
