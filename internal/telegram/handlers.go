@@ -7,10 +7,12 @@ import (
 	"image/png"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/tgerr"
 	"rsc.io/qr"
 )
 
@@ -41,6 +43,9 @@ func (s *Service) RegisterRoutes(r gin.IRouter, apiToken string) {
 	api.POST("/webhooks", s.createWebhook)
 	api.GET("/webhooks", s.listWebhooks)
 	api.DELETE("/webhooks/:id", s.deleteWebhook)
+
+	// Signed links, opened without the API token (e.g. by a CRM's browser).
+	g.GET("/media/:peer/:id", s.serveMedia)
 
 	s.registerEchatRoutes(r, apiToken)
 }
@@ -74,6 +79,8 @@ func writeError(c *gin.Context, err error) {
 		status = http.StatusUnprocessableEntity
 	case errors.Is(err, ErrPeerNotFound), errors.Is(err, ErrSubscriptionNotFound), errors.Is(err, ErrMessageNotFound):
 		status = http.StatusNotFound
+	case errors.Is(err, ErrInvalidMessage), errors.Is(err, ErrFileFetch), errors.Is(err, ErrFileTooLarge):
+		status = http.StatusUnprocessableEntity
 	case errors.Is(err, ErrInvalidReaction):
 		status = http.StatusUnprocessableEntity
 	case errors.Is(err, ErrNotAllowed):
@@ -84,6 +91,13 @@ func writeError(c *gin.Context, err error) {
 		status = http.StatusConflict
 	case errors.Is(err, context.DeadlineExceeded):
 		status = http.StatusGatewayTimeout
+	case errors.Is(err, ErrBusy):
+		status = http.StatusTooManyRequests
+		c.Header("Retry-After", "30")
+	}
+	if d, ok := tgerr.AsFloodWait(err); ok {
+		status = http.StatusTooManyRequests
+		c.Header("Retry-After", strconv.Itoa(int(d.Seconds())))
 	}
 	c.JSON(status, gin.H{"message": err.Error()})
 }
@@ -186,13 +200,19 @@ func (s *Service) listMessages(c *gin.Context) {
 
 func (s *Service) sendMessage(c *gin.Context) {
 	var body struct {
-		Text string `json:"text" binding:"required,max=4096"`
+		Text    string `json:"text" binding:"max=4096"`
+		FileURL string `json:"file_url" binding:"omitempty,url,max=2048"`
+		ReplyTo int    `json:"reply_to" binding:"min=0"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	id, err := s.Send(c.Request.Context(), c.Param("peer"), body.Text)
+	if strings.TrimSpace(body.Text) == "" && body.FileURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "text or file_url is required"})
+		return
+	}
+	id, err := s.SendWith(c.Request.Context(), c.Param("peer"), body.Text, SendOptions{FileURL: body.FileURL, ReplyTo: body.ReplyTo})
 	if err != nil {
 		writeError(c, err)
 		return

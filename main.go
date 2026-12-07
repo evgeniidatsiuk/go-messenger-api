@@ -78,7 +78,15 @@ func setupTelegram(ctx context.Context, router *gin.Engine) <-chan struct{} {
 		log.Println("warning: TELEGRAM_API_TOKEN is not set; anyone who can reach this server can read and send your Telegram messages")
 	}
 
-	svc := telegram.New(telegram.Config{AppID: appID, AppHash: appHash, SessionPath: sessionPath}, slog.Default())
+	mediaSecret := os.Getenv("TELEGRAM_MEDIA_SECRET")
+	if mediaSecret == "" {
+		mediaSecret = apiToken // media links stay valid across restarts
+	}
+	svc := telegram.New(telegram.Config{
+		AppID: appID, AppHash: appHash, SessionPath: sessionPath,
+		PublicURL:   os.Getenv("TELEGRAM_PUBLIC_URL"),
+		MediaSecret: mediaSecret,
+	}, slog.Default())
 	go func() {
 		defer close(done)
 		if err := svc.Run(ctx); err != nil && ctx.Err() == nil {

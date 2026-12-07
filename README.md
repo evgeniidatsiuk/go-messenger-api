@@ -38,6 +38,9 @@ with the Telegram app; the session is saved to disk and reused on restart.
 | `TELEGRAM_APP_HASH` | yes | – | App hash from my.telegram.org |
 | `TELEGRAM_API_TOKEN` | strongly advised | none (open!) | Bearer token required on every `/telegram` route |
 | `TELEGRAM_SESSION_PATH` | no | `telegram.session.json` | Where the auth key is stored |
+| `TELEGRAM_PUBLIC_URL` | for media links | none | Public base URL of this server, e.g. `https://msg.example.com`; without it messages carry no `media.url` |
+| `TELEGRAM_MEDIA_SECRET` | no | `TELEGRAM_API_TOKEN` | Key that signs media download links; changing it invalidates links already sent |
+| `TELEGRAM_ECHAT_WEBHOOK_URL` | no | none | Subscribes this URL to all chats in e-chat format at startup |
 
 > **Security:** the session file grants full access to the account. It is in
 > `.gitignore`; never commit or share it. Without `TELEGRAM_API_TOKEN`, anyone
@@ -57,7 +60,7 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `POST` | `/telegram/logout` | Log out and drop the session |
 | `GET` | `/telegram/dialogs?limit=50` | Recent private chats (limit 1–100) |
 | `GET` | `/telegram/dialogs/:peer/messages?limit=50&before_id=0` | Message history, newest first |
-| `POST` | `/telegram/dialogs/:peer/messages` | Send `{"text": "..."}` (max 4096 chars) |
+| `POST` | `/telegram/dialogs/:peer/messages` | Send `{"text": "...", "file_url": "https://...", "reply_to": 123}`: text up to 4096 chars, or a file with a caption up to 1024 |
 | `PATCH` | `/telegram/dialogs/:peer/messages/:id` | Edit your message: `{"text": "..."}` |
 | `DELETE` | `/telegram/dialogs/:peer/messages/:id?for_everyone=true` | Delete a message (only for you unless `for_everyone`) |
 | `PUT` | `/telegram/dialogs/:peer/messages/:id/reaction` | React: `{"emoji": "👍"}` |
@@ -65,13 +68,41 @@ All routes take `Authorization: Bearer <token>` (or `?token=`).
 | `POST` | `/telegram/webhooks` | Subscribe: `{"url": "https://...", "peer": "+380..."}`; returns the signing `secret` once |
 | `GET` | `/telegram/webhooks` | List subscriptions with delivered / failed / dropped counters |
 | `DELETE` | `/telegram/webhooks/:id` | Unsubscribe |
+| `GET` | `/telegram/media/:peer/:id?sig=...` | Download a message's file. No token: the link is signed (it is the `media.url` of a message) |
 
 `:peer` is a numeric user ID (from `/dialogs`), a `@username` or a `+phone`
 number. The Telegram service chat (777000) carries login codes, so it is never
 listed, read, written to or forwarded. Media messages carry a `media` object
 (`type`: photo, video, voice, sticker, document, …, plus file name, size,
-duration); the caption is in `text`, and files are not downloaded. A phone number resolves only if the person is in your contacts or
+duration, and `url` when `TELEGRAM_PUBLIC_URL` is set); the caption is in
+`text`. The file is not stored: the signed `url` streams it from Telegram on
+each request. A phone number resolves only if the person is in your contacts or
 lets anyone find them by number, and Telegram rate-limits these lookups.
+
+Sending a file: `file_url` must be an `http(s)` URL this server can download
+(up to 50 MB). JPEG, PNG and WebP go as photos (Telegram recompresses them);
+anything else goes as a document, named from `Content-Disposition` or the URL.
+A URL that cannot be downloaded answers 422.
+
+### Pacing (not getting the account banned)
+
+A personal account is limited far harder than a bot: bursts get `FLOOD_WAIT`
+("wait N seconds"), and messaging many people quickly gets `PEER_FLOOD`, a spam
+restriction that can last days. Every Telegram call therefore goes through a
+pacer (`internal/telegram/ratelimit.go`):
+
+- sends, edits, deletes and reactions: a burst of 3, then 1 per second, and at
+  most 1 per second to the same chat;
+- `@username` / `+phone` lookups: a burst of 3, then 1 per 6 seconds (results
+  are cached, so repeat sends to the same person do not look up again);
+- other calls: 10 per second; file transfers are not paced.
+
+Calls queue in arrival order. One that would wait more than 30 s is refused at
+once with `429 Too Many Requests` (`Retry-After: 30`; e-chat routes answer
+`Too many requests. try again later`), so a CRM retries later instead of piling
+up requests. When Telegram still answers `FLOOD_WAIT`, that kind of call pauses
+for everyone; waits up to a minute are waited out and retried, longer ones
+answer 429 with Telegram's `Retry-After`.
 
 ```sh
 curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
@@ -154,8 +185,9 @@ What it does:
 
 Limits:
 
-- `file_path` (sending files) is not supported yet and answers `ERROR`; incoming
-  media arrive as `type: media` with file name and size but no download URL.
+- `file_path` is sent as a file (see "Sending a file" above); incoming media
+  arrive as `type: media` with `media` = the signed download URL. Set
+  `TELEGRAM_PUBLIC_URL` to an `https` address the CRM can reach.
 - The link from your message IDs to Telegram's is kept in memory (last 10,000):
   after a restart, edits and deletes of earlier messages answer `Message not found`.
 - Edits made on the phone to messages sent through the API are not forwarded.
@@ -171,6 +203,8 @@ Done so far:
 - [x] Media metadata on messages; the Telegram service chat (login codes) is never exposed
 
 - [x] e-chat compatible Telegram API and webhooks (see above)
+- [x] Sending files (`file_url` / `file_path`) and signed download URLs for incoming media
+- [x] Pacing of Telegram calls: per-kind and per-chat token buckets, bounded queue, `FLOOD_WAIT` handling
 
 Next, before easy_crm_backend switches from e-chat:
 
@@ -180,9 +214,9 @@ Next, before easy_crm_backend switches from e-chat:
   - [ ] edit and delete from the CRM
   - [ ] incoming message, reply (`reply_to`), and an edit from the customer
   - [ ] message sent from the phone shows up as a manager message
-  - [ ] error fallback: unknown user, wrong key, attachment → expected CRM retry/fallback
+  - [ ] error fallback: unknown user, wrong key, busy (429) → expected CRM retry/fallback
+  - [ ] attachment from the CRM arrives; customer's photo/document opens from the CRM via `media`
   - [ ] compare one real e-chat webhook with ours (especially `sender.id`) so existing customers still match
-- [ ] Sending files (`file_path`) and incoming media download URLs
 - [ ] Keep the CRM-ID → Telegram-ID link across restarts, or accept the limit
 
 What comes next (scoped tokens, SSE, WhatsApp, …) is in the roadmap below.
@@ -254,8 +288,9 @@ read them as worked examples.
 - [x] Clean stop: cancel, let in-flight deliveries end, wait for every goroutine (`Hub.Close`, `Unsubscribe`)
 - [ ] Cap total outgoing deliveries across subscribers with a semaphore or worker pool
 - [ ] `GET /telegram/events`: a Server-Sent Events stream on the same hub, with slow-consumer handling
-- [ ] Per-token rate limiter on sending: write a token bucket yourself, then compare with `golang.org/x/time/rate`; honour Telegram's `FLOOD_WAIT`
-- [ ] Peer resolution cache with TTL; collapse concurrent lookups of the same `@username` / `+phone` with `singleflight`
+- [x] Rate limiter on sending: a token bucket written by hand (GCRA, `ratelimit.go`), tested with a fake clock; honours Telegram's `FLOOD_WAIT`
+- [ ] Compare it with `golang.org/x/time/rate`, and add a per-API-token limit once there are several clients
+- [ ] Peer resolution cache with TTL (an LRU without TTL exists); collapse concurrent lookups of the same `@username` / `+phone` with `singleflight`
 - [ ] `GET /telegram/dialogs?include=last_messages` that fetches history for N chats concurrently with `errgroup.WithContext` and a limit; the first error cancels the rest
 - [ ] Deliberately leak a goroutine in the hub, detect it with `goleak` and the `pprof` goroutine profile, fix it
 - [ ] `Publish` three ways (RWMutex, channel-owned map, `atomic.Pointer` to an immutable subscriber slice) and benchmark them

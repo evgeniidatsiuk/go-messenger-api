@@ -96,9 +96,10 @@ func echatDescription(err error) string {
 		return echatNeedActivation
 	case errors.Is(err, ErrMessageNotFound):
 		return "Message not found"
-	case errors.Is(err, ErrNotAllowed):
+	case errors.Is(err, ErrNotAllowed), errors.Is(err, ErrInvalidMessage),
+		errors.Is(err, ErrFileFetch), errors.Is(err, ErrFileTooLarge):
 		return err.Error()
-	case errors.As(err, &rpc) && (rpc.Code == 420 || rpc.IsType("PEER_FLOOD")):
+	case errors.Is(err, ErrBusy), errors.As(err, &rpc) && (rpc.Code == 420 || rpc.IsType("PEER_FLOOD")):
 		return echatTooManyReqs
 	default:
 		return echatSendError
@@ -166,11 +167,7 @@ func (s *Service) echatSend(c *gin.Context) {
 		return
 	}
 	msg := req.Message
-	if msg.FilePath != "" {
-		echatError(c, "File sending is not supported yet")
-		return
-	}
-	if strings.TrimSpace(msg.Text) == "" || len(msg.Text) > 4096 {
+	if (strings.TrimSpace(msg.Text) == "" && msg.FilePath == "") || len(msg.Text) > 4096 {
 		echatError(c, "Message text must be 1 to 4096 characters")
 		return
 	}
@@ -205,7 +202,7 @@ func (s *Service) echatSend(c *gin.Context) {
 		err  error
 	)
 	for _, peer := range candidates {
-		tgID, err = s.SendWith(c.Request.Context(), peer, msg.Text, SendOptions{ReplyTo: replyTo, ClientID: clientID})
+		tgID, err = s.SendWith(c.Request.Context(), peer, msg.Text, SendOptions{ReplyTo: replyTo, ClientID: clientID, FileURL: msg.FilePath})
 		if !errors.Is(err, ErrPeerNotFound) {
 			break // sent, or failed for a reason another identifier will not fix
 		}
@@ -294,6 +291,7 @@ type echatMessage struct {
 	Type       string `json:"type"` // text or media
 	FileName   string `json:"file_name,omitempty"`
 	FileSize   string `json:"file_size,omitempty"`
+	Media      string `json:"media,omitempty"` // download URL
 	ReplyTo    string `json:"reply_to,omitempty"`
 }
 
@@ -370,6 +368,7 @@ func (s *Service) encodeEchat(ev Event) ([]byte, bool) {
 		if m.Media.Size > 0 {
 			out.Message.FileSize = strconv.FormatInt(m.Media.Size, 10)
 		}
+		out.Message.Media = m.Media.URL
 	}
 	if m.ReplyTo > 0 {
 		out.Message.ReplyTo = strconv.Itoa(m.ReplyTo)

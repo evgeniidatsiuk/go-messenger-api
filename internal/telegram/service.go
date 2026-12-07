@@ -32,6 +32,17 @@ type Config struct {
 	AppID       int
 	AppHash     string
 	SessionPath string // file holding the auth key; keep it secret
+
+	// PublicURL is this server's address as clients reach it, e.g.
+	// https://msg.example.com. Media URLs in events are built from it; when
+	// empty, events carry no media URL.
+	PublicURL string
+	// Limits paces Telegram calls; zero means DefaultLimits().
+	Limits Limits
+
+	// MediaSecret signs media URLs. Changing it invalidates links already
+	// handed out. Empty: a random secret per process.
+	MediaSecret string
 }
 
 // LoginState is where the QR login flow currently is.
@@ -54,6 +65,7 @@ var (
 	ErrNotAuthorized  = errors.New("not logged in to telegram")
 	ErrNoPasswordWait = errors.New("no 2FA password is being waited for")
 	ErrPeerNotFound   = errors.New("peer not found")
+	ErrInvalidMessage = errors.New("invalid message")
 )
 
 // serviceUserID is Telegram's own account. Its chat carries login codes, so
@@ -102,7 +114,10 @@ type Service struct {
 	// (e-chat's message.id) to the Telegram message ID, for later edits and
 	// deletes. pendingSends maps a send's random_id to that client ID until
 	// Telegram reports the message ID.
-	clientMsgs   *lru[string, int]
+	clientMsgs  *lru[string, int]
+	mediaSecret []byte
+	// resolved caches @username / +phone lookups, which Telegram limits most.
+	resolved     *lru[string, int64]
 	pendingSends sync.Map // int64 → string
 
 	updMu   sync.Mutex
@@ -134,6 +149,17 @@ func New(cfg Config, log *slog.Logger) *Service {
 		gaps:       gaps,
 		msgs:       newMsgCache(msgCacheSize),
 		clientMsgs: newLRU[string, int](msgCacheSize),
+		resolved:   newLRU[string, int64](msgCacheSize),
+	}
+	if cfg.Limits == (Limits{}) {
+		cfg.Limits = DefaultLimits()
+		s.cfg.Limits = cfg.Limits
+	}
+	pace := newPacer(cfg.Limits, log.Warn)
+	s.mediaSecret = []byte(cfg.MediaSecret)
+	if len(s.mediaSecret) == 0 {
+		s.mediaSecret = make([]byte, 32)
+		_, _ = rand.Read(s.mediaSecret)
 	}
 	dispatcher.OnNewMessage(s.onNewMessage)
 	dispatcher.OnEditMessage(s.onEditMessage)
@@ -151,6 +177,7 @@ func New(cfg Config, log *slog.Logger) *Service {
 		// Feed updates returned by our own calls (sends, edits, reactions) to
 		// the manager too, and apply the pts of our own deletions.
 		Middlewares: []telegram.Middleware{
+			pace,
 			hook.UpdateHook(func(ctx context.Context, u tg.UpdatesClass) error {
 				s.linkSends(u)
 				return gaps.Handle(ctx, u)
@@ -417,6 +444,12 @@ func (s *Service) knownUser(id int64) *User {
 
 func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
 	out := Message{ID: m.ID, Outgoing: m.Out, Text: m.Message, Date: time.Unix(int64(m.Date), 0).UTC(), Media: newMedia(m.Media)}
+	if out.Media != nil && downloadable(out.Media) {
+		if f, ok := fileOf(m); ok && out.Media.Size == 0 {
+			out.Media.Size = f.size // photos carry their size per resolution
+		}
+		out.Media.URL = s.mediaURL(peerID, m.ID)
+	}
 	editDate, edited := m.GetEditDate()
 	if edited && !m.EditHide {
 		t := time.Unix(int64(editDate), 0).UTC()
@@ -536,6 +569,7 @@ func (s *Service) History(ctx context.Context, peer string, limit, beforeID int)
 type SendOptions struct {
 	ReplyTo  int    // Telegram message ID to reply to
 	ClientID string // the caller's own ID for the message, echoed in events
+	FileURL  string // a file to download and send, with the text as caption
 }
 
 // Send sends a text message and returns the new message ID when Telegram
@@ -557,17 +591,48 @@ func (s *Service) SendWith(ctx context.Context, peer, text string, opt SendOptio
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return 0, err
 	}
-	req := &tg.MessagesSendMessageRequest{Peer: input, Message: text, RandomID: int64(binary.LittleEndian.Uint64(rnd[:]))}
+	randomID := int64(binary.LittleEndian.Uint64(rnd[:]))
+	var replyTo tg.InputReplyToClass
 	if opt.ReplyTo > 0 {
-		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: opt.ReplyTo})
+		replyTo = &tg.InputReplyToMessage{ReplyToMsgID: opt.ReplyTo}
 	}
+
+	// Fetch and upload a file before registering the send, so a slow
+	// download holds nothing.
+	var media tg.InputMediaClass
+	if opt.FileURL != "" {
+		if len([]rune(text)) > captionMaxLen {
+			return 0, fmt.Errorf("%w: a caption is at most %d characters", ErrInvalidMessage, captionMaxLen)
+		}
+		f, err := fetchFile(ctx, opt.FileURL)
+		if err != nil {
+			return 0, err
+		}
+		if media, err = s.inputMedia(ctx, f); err != nil {
+			return 0, err
+		}
+	}
+
 	if opt.ClientID != "" {
 		// linkSends links the client ID to the message as soon as Telegram
 		// reports its ID, before the new-message event is published.
-		s.pendingSends.Store(req.RandomID, opt.ClientID)
-		defer s.pendingSends.Delete(req.RandomID) // no-op once linked
+		s.pendingSends.Store(randomID, opt.ClientID)
+		defer s.pendingSends.Delete(randomID) // no-op once linked
 	}
-	upd, err := s.client.API().MessagesSendMessage(ctx, req)
+	var upd tg.UpdatesClass
+	if media != nil {
+		req := &tg.MessagesSendMediaRequest{Peer: input, Media: media, Message: text, RandomID: randomID}
+		if replyTo != nil {
+			req.SetReplyTo(replyTo)
+		}
+		upd, err = s.client.API().MessagesSendMedia(ctx, req)
+	} else {
+		req := &tg.MessagesSendMessageRequest{Peer: input, Message: text, RandomID: randomID}
+		if replyTo != nil {
+			req.SetReplyTo(replyTo)
+		}
+		upd, err = s.client.API().MessagesSendMessage(ctx, req)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("send message: %w", err)
 	}
@@ -617,6 +682,9 @@ func (s *Service) lookupPeer(ctx context.Context, peer string) (tg.InputPeerClas
 			}
 			return -1
 		}, peer)
+		if in, id, ok := s.cachedResolve("+" + phone); ok {
+			return in, id, nil
+		}
 		// Finds the user only if they are in your contacts or their privacy
 		// settings let anyone find them by number. Telegram rate-limits this.
 		res, err := s.client.API().ContactsResolvePhone(ctx, phone)
@@ -626,10 +694,13 @@ func (s *Service) lookupPeer(ctx context.Context, peer string) (tg.InputPeerClas
 		if err != nil {
 			return nil, 0, fmt.Errorf("resolve phone: %w", err)
 		}
-		return s.fromResolved(res, peer)
+		return s.fromResolved(res, peer, "+"+phone)
 	}
 
 	username := strings.TrimPrefix(peer, "@")
+	if in, id, ok := s.cachedResolve("@" + strings.ToLower(username)); ok {
+		return in, id, nil
+	}
 	res, err := s.client.API().ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{Username: username})
 	if tgerr.Is(err, "USERNAME_NOT_OCCUPIED", "USERNAME_INVALID") {
 		return nil, 0, fmt.Errorf("%w: @%s", ErrPeerNotFound, username)
@@ -637,10 +708,20 @@ func (s *Service) lookupPeer(ctx context.Context, peer string) (tg.InputPeerClas
 	if err != nil {
 		return nil, 0, fmt.Errorf("resolve username: %w", err)
 	}
-	return s.fromResolved(res, "@"+username)
+	return s.fromResolved(res, "@"+username, "@"+strings.ToLower(username))
 }
 
-func (s *Service) fromResolved(res *tg.ContactsResolvedPeer, label string) (tg.InputPeerClass, int64, error) {
+func (s *Service) cachedResolve(key string) (tg.InputPeerClass, int64, bool) {
+	id, ok := s.resolved.get(key)
+	if !ok {
+		return nil, 0, false
+	}
+	in, ok := s.cachedPeer(id)
+	return in, id, ok
+}
+
+// fromResolved reads a lookup result and caches it under cacheKey.
+func (s *Service) fromResolved(res *tg.ContactsResolvedPeer, label, cacheKey string) (tg.InputPeerClass, int64, error) {
 	p, ok := res.Peer.(*tg.PeerUser)
 	if !ok {
 		return nil, 0, fmt.Errorf("%w: %s is not a user", ErrPeerNotFound, label)
@@ -651,6 +732,7 @@ func (s *Service) fromResolved(res *tg.ContactsResolvedPeer, label string) (tg.I
 		}
 	}
 	if ip, ok := s.cachedPeer(p.UserID); ok {
+		s.resolved.put(cacheKey, p.UserID)
 		return ip, p.UserID, nil
 	}
 	return nil, 0, fmt.Errorf("%w: %s", ErrPeerNotFound, label)

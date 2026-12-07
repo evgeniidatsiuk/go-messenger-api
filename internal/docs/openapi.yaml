@@ -205,10 +205,20 @@ paths:
           application/json:
             schema:
               type: object
-              required: [text]
               properties:
-                text: { type: string, minLength: 1, maxLength: 4096 }
-            example: { text: hello }
+                text: { type: string, maxLength: 4096, description: 'Message text, or the caption (up to 1024) when sending a file. Required without `file_url`.' }
+                file_url:
+                  type: string
+                  format: uri
+                  description: |
+                    An http(s) URL of a file to send (up to 50 MB). The server
+                    downloads it and uploads it to Telegram, nothing is stored.
+                    JPEG, PNG and WebP go as photos, anything else as a document
+                    with its file name.
+                reply_to: { type: integer, description: Telegram message ID to reply to. }
+            examples:
+              text: { value: { text: hello } }
+              file: { value: { text: 'Your invoice', file_url: 'https://crm.example.com/files/invoice.pdf' } }
       responses:
         '201':
           description: Sent.
@@ -220,6 +230,12 @@ paths:
                 properties:
                   id: { type: integer, description: 'New message ID, or 0 when Telegram did not report it.' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '422':
+          description: The file could not be downloaded, is over 50 MB, or the caption is too long.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '502': { $ref: '#/components/responses/Upstream' }
@@ -250,6 +266,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '502': { $ref: '#/components/responses/Upstream' }
         '503': { $ref: '#/components/responses/NotReady' }
     delete:
@@ -270,6 +287,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '502': { $ref: '#/components/responses/Upstream' }
         '503': { $ref: '#/components/responses/NotReady' }
 
@@ -302,6 +320,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '502': { $ref: '#/components/responses/Upstream' }
         '503': { $ref: '#/components/responses/NotReady' }
     delete:
@@ -313,7 +332,33 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
         '502': { $ref: '#/components/responses/Upstream' }
+        '503': { $ref: '#/components/responses/NotReady' }
+
+  /telegram/media/{peer}/{id}:
+    get:
+      tags: [Telegram messages]
+      summary: Download a message's file
+      description: |
+        Streams the file of a photo, video, voice note, document, etc. straight
+        from Telegram; nothing is stored. Links come in events and messages
+        (`media.url`) and are signed with `sig`, so they work without the API
+        token (e.g. opened by a CRM in a browser) but cannot be guessed. They
+        stay valid while `TELEGRAM_MEDIA_SECRET` (or the API token) is unchanged.
+      operationId: telegramDownloadMedia
+      security: []
+      parameters:
+        - { name: peer, in: path, required: true, schema: { type: integer, format: int64 } }
+        - $ref: '#/components/parameters/MessageID'
+        - { name: sig, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The file, with its MIME type and file name.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/NotReady' }
 
   /telegram/webhooks:
@@ -393,7 +438,7 @@ paths:
         `username`, then `phone`. `message.id` is your own ID for the message:
         it is echoed in the delivery-status webhook and accepted by Edit and
         Delete, and a repeated send with the same ID is not sent twice.
-        `file_path` is not supported yet and answers `ERROR`.
+        `file_path` is an http(s) URL of a file to send, with `text` as caption.
       operationId: echatSendMessage
       security: [{ echatKey: [] }]
       requestBody:
@@ -626,6 +671,14 @@ components:
     Unauthorized:
       description: Missing or invalid API token, or Telegram is not logged in.
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    TooManyRequests:
+      description: |
+        Paced to protect the account from Telegram's flood limits: the call
+        would have queued for over 30 s, or Telegram asked to wait
+        (FLOOD_WAIT). Retry after `Retry-After` seconds.
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     Forbidden:
       description: Telegram does not allow this, e.g. editing someone else's message or one too old to edit.
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
@@ -709,6 +762,7 @@ components:
         size: { type: integer, format: int64, description: Bytes. }
         duration: { type: number, description: Seconds, for audio and video. }
         emoji: { type: string, description: "Sticker's emoji or dice emoticon." }
+        url: { type: string, format: uri, description: 'Signed download link (see GET /telegram/media). Present when `TELEGRAM_PUBLIC_URL` is set and the media has a file.' }
 
     Dialog:
       type: object
@@ -784,7 +838,7 @@ components:
           properties:
             id: { type: string, description: Your own ID for the message. }
             text: { type: string, maxLength: 4096 }
-            file_path: { type: string, description: Not supported yet. }
+            file_path: { type: string, description: 'http(s) URL of a file to send (up to 50 MB).' }
             reply_to: { type: string, description: Telegram message ID to reply to. }
         receiver:
           type: object
@@ -842,6 +896,7 @@ components:
             type: { type: string, enum: [text, media] }
             file_name: { type: string }
             file_size: { type: string }
+            media: { type: string, description: 'Signed download URL of the file, when `TELEGRAM_PUBLIC_URL` is set.' }
             reply_to: { type: string }
 
     EchatStatus:

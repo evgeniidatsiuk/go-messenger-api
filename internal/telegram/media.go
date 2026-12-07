@@ -13,6 +13,9 @@ type Media struct {
 	Size     int64   `json:"size,omitempty"`     // bytes
 	Duration float64 `json:"duration,omitempty"` // seconds, for audio and video
 	Emoji    string  `json:"emoji,omitempty"`    // sticker's emoji or dice emoticon
+	// URL downloads the file (streamed from Telegram, signed, no token
+	// needed). Set when the server's public URL is configured.
+	URL string `json:"url,omitempty"`
 }
 
 // newMedia maps Telegram media to Media. It returns nil for no media and for
