@@ -1,8 +1,75 @@
 # go-messenger-api
 
-A blog API used as a vehicle for learning production-grade Go.
+A blog API used as a vehicle for learning production-grade Go, growing into an
+HTTP gateway for personal messenger accounts (Telegram now, WhatsApp next).
 
 Run it: `go run .` → `http://localhost:8080/posts`
+
+## Telegram
+
+Exposes **your own Telegram account** (not a bot) over HTTP via MTProto
+([gotd/td](https://github.com/gotd/td)). You log in once by scanning a QR code
+with the Telegram app; the session is saved to disk and reused on restart.
+
+### Setup
+
+1. Create an app at <https://my.telegram.org> → *API development tools* to get an app ID and hash.
+2. Run with:
+
+   ```sh
+   export TELEGRAM_APP_ID=123456
+   export TELEGRAM_APP_HASH=your_app_hash
+   export TELEGRAM_API_TOKEN=$(openssl rand -hex 32)
+   go run .
+   ```
+
+3. Open `http://localhost:8080/telegram/login?token=$TELEGRAM_API_TOKEN` and scan
+   the QR code (Telegram → Settings → Devices → Link Desktop Device). If the
+   account has 2FA, the page asks for the password.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `TELEGRAM_APP_ID` | yes | – | App ID from my.telegram.org; Telegram is disabled without it |
+| `TELEGRAM_APP_HASH` | yes | – | App hash from my.telegram.org |
+| `TELEGRAM_API_TOKEN` | strongly advised | none (open!) | Bearer token required on every `/telegram` route |
+| `TELEGRAM_SESSION_PATH` | no | `telegram.session.json` | Where the auth key is stored |
+
+> **Security:** the session file grants full access to the account. It is in
+> `.gitignore`; never commit or share it. Without `TELEGRAM_API_TOKEN`, anyone
+> who can reach the server can read and send your messages.
+
+### Endpoints
+
+All routes take `Authorization: Bearer <token>` (or `?token=`).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/telegram/login` | Browser login page with the QR code |
+| `GET` | `/telegram/login/status` | Login state: `connecting`, `logged_out`, `waiting_scan`, `password_needed`, `authorized`, `failed` |
+| `POST` | `/telegram/login/qr` | Start a QR login |
+| `GET` | `/telegram/login/qr.png` | Current QR code as PNG |
+| `POST` | `/telegram/login/password` | Submit 2FA password: `{"password": "..."}` |
+| `POST` | `/telegram/logout` | Log out and drop the session |
+| `GET` | `/telegram/dialogs?limit=50` | Recent private chats (limit 1–100) |
+| `GET` | `/telegram/dialogs/:peer/messages?limit=50&before_id=0` | Message history, newest first |
+| `POST` | `/telegram/dialogs/:peer/messages` | Send `{"text": "..."}` (max 4096 chars) |
+
+`:peer` is a numeric user ID (from `/dialogs`) or a `@username`.
+
+```sh
+curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
+     -d '{"text":"hello"}' localhost:8080/telegram/dialogs/@durov/messages
+```
+
+### Messenger roadmap
+
+- [ ] Address peers by phone number (`contacts.resolvePhone`; only works when the person's privacy settings allow it or they are in your contacts)
+- [ ] Receive messages in real time: handle `UpdateNewMessage` in the update dispatcher and publish to an internal pub/sub hub
+- [ ] Webhooks: `POST/GET/DELETE /telegram/webhooks` to subscribe a URL to one peer (phone, ID or username); HMAC-signed deliveries (`X-Signature`), retries with backoff, per-subscriber queue so a slow endpoint cannot block others
+- [ ] Persist subscriptions (JSON file first, the DB from milestone 4 later)
+- [ ] SSE/WebSocket stream as an alternative to webhooks for browser clients
+- [ ] WhatsApp via [whatsmeow](https://github.com/tulir/whatsmeow): same QR-login model and route shape under `/whatsapp`. Unofficial, so use a number you can afford to have banned
+- [ ] Extract a common `Messenger` interface once two implementations exist (not before)
 
 ## Roadmap
 
@@ -14,12 +81,12 @@ earlier ones.
 
 ### 0. Fix what is already here
 
-- [ ] Run `gofmt` (the file uses spaces; Go uses tabs) and set up format-on-save
-- [ ] Run `go mod tidy`: gin is marked `// indirect` although it is imported directly, and `go.sum` is not committed
-- [ ] `addPost` returns silently on a bad body. Return a 400 with a JSON error
+- [x] Run `gofmt` (the file uses spaces; Go uses tabs) and set up format-on-save
+- [x] Run `go mod tidy`: gin is marked `// indirect` although it is imported directly, and `go.sum` is not committed
+- [x] `addPost` returns silently on a bad body. Return a 400 with a JSON error
 - [ ] `posts` is a global slice mutated from concurrent handlers. Prove the data race with `go run -race .` and a parallel load (`hey` or `vegeta`), then fix it with `sync.RWMutex`
-- [ ] Check the error from `router.Run`
-- [ ] Make `CreatedAt` a `time.Time` and generate `ID` on the server (UUID)
+- [x] Check the error from `router.Run`
+- [x] Make `CreatedAt` a `time.Time` and generate `ID` on the server (UUID)
 
 ### 1. Project structure and idiomatic design
 
