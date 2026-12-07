@@ -22,6 +22,18 @@ tags:
     description: Direct (private) chats only; groups and channels are skipped. The Telegram service chat (user 777000, which carries login codes) is never listed, read, written to or forwarded.
   - name: Telegram webhooks
     description: Real-time delivery of new messages to your HTTP endpoint.
+  - name: e-chat compatible
+    description: |
+      The Telegram part of the e-chat.tech API, so a client built for e-chat
+      (easy_crm_backend) switches by changing its base URL from
+      `https://telegram.e-chat.tech/api` to `{this server}/echat/telegram/api`
+      and its `Api` key to `TELEGRAM_API_TOKEN`. Webhooks in e-chat's shape come
+      from a subscription with `format: echat`, or `TELEGRAM_ECHAT_WEBHOOK_URL`.
+
+      Responses are HTTP 200 with `status: SUCCESS` or `status: ERROR` and an
+      e-chat `description` (`User does not exist`, `Too many requests. try again
+      later`, `Send error. Try again`, `Number requires activation`, `Invalid user
+      number`), which e-chat clients use to choose between retry and fallback.
 security:
   - bearerAuth: []
 
@@ -324,6 +336,7 @@ paths:
               properties:
                 url: { type: string, format: uri, maxLength: 2048, description: 'Absolute http(s) URL.' }
                 peer: { type: string, maxLength: 64, default: '*', description: 'User ID, `@username`, `+phone`, or `*` for all private chats.' }
+                format: { type: string, enum: [native, echat], default: native, description: 'Body format: this API''s events, or e-chat''s webhooks.' }
             example: { url: 'https://example.com/hook', peer: '+380501234567' }
       responses:
         '201':
@@ -370,6 +383,89 @@ paths:
         '204': { description: Removed. An in-flight delivery is cancelled. }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /echat/telegram/api/SendMessage.php:
+    post:
+      tags: [e-chat compatible]
+      summary: Send a message (e-chat)
+      description: |
+        Sends `message.text` to the receiver, trying `receiver.id`, then
+        `username`, then `phone`. `message.id` is your own ID for the message:
+        it is echoed in the delivery-status webhook and accepted by Edit and
+        Delete, and a repeated send with the same ID is not sent twice.
+        `file_path` is not supported yet and answers `ERROR`.
+      operationId: echatSendMessage
+      security: [{ echatKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatSendRequest' }
+            example:
+              user: { number: '380501112233' }
+              message: { id: 7f9c1e2a-crm-message-id, text: 'Ваше замовлення відправлено', reply_to: '1234' }
+              receiver: { phone: '380671234567' }
+      responses:
+        '200':
+          description: '`SUCCESS` with `message_id` and `telegram_id`, or `ERROR` with `description`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+        '401':
+          description: Wrong `Api` key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+
+  /echat/telegram/api/EditMessage.php:
+    post:
+      tags: [e-chat compatible]
+      summary: Edit a message (e-chat)
+      description: '`message.id` is the ID you sent the message with, or the `<peer>_<message>` id from an incoming webhook.'
+      operationId: echatEditMessage
+      security: [{ echatKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatChangeRequest' }
+            example: { user: { number: '380501112233' }, message: { id: 7f9c1e2a-crm-message-id, text: 'Виправлений текст' } }
+      responses:
+        '200':
+          description: '`SUCCESS` or `ERROR`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+        '401':
+          description: Wrong `Api` key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+
+  /echat/telegram/api/DeleteMessage.php:
+    post:
+      tags: [e-chat compatible]
+      summary: Delete a message (e-chat)
+      description: Deletes the message for both sides. `message.id` as for Edit.
+      operationId: echatDeleteMessage
+      security: [{ echatKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatChangeRequest' }
+            example: { user: { number: '380501112233' }, message: { id: 7f9c1e2a-crm-message-id } }
+      responses:
+        '200':
+          description: '`SUCCESS` or `ERROR`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
+        '401':
+          description: Wrong `Api` key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EchatResponse' }
 
 webhooks:
   message.new:
@@ -444,12 +540,51 @@ webhooks:
       requestBody: *webhookBody
       responses: *webhookResponses
 
+  echat.IncomingMessage:
+    post:
+      tags: [e-chat compatible]
+      summary: Message (e-chat format)
+      description: |
+        Sent to `format: echat` subscriptions for new and edited messages,
+        incoming, or outgoing from another device (`direction: outgoing`). An
+        edit repeats the message with the same `message.id`
+        (`<peer>_<telegram_id>`). Reactions and deletions are not sent: e-chat has
+        no such events. Signed like native webhooks.
+      operationId: onEchatIncomingMessage
+      security: []
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatIncoming' }
+      responses: *webhookResponses
+  echat.OutgoingMessageStatus:
+    post:
+      tags: [e-chat compatible]
+      summary: Delivery status (e-chat format)
+      description: 'Sent to `format: echat` subscriptions once a message sent through SendMessage.php is delivered; `message_id` is the ID it was sent with.'
+      operationId: onEchatOutgoingStatus
+      security: []
+      parameters: *webhookHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EchatStatus' }
+      responses: *webhookResponses
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       description: The `TELEGRAM_API_TOKEN` value. Required on all `/telegram` routes when the variable is set.
+    echatKey:
+      type: apiKey
+      in: header
+      name: Api
+      description: e-chat's API key header; set it to `TELEGRAM_API_TOKEN`.
     tokenQuery:
       type: apiKey
       in: query
@@ -547,6 +682,7 @@ components:
         text: { type: string, description: 'Text, or the caption of media; empty for media without a caption.' }
         date: { type: string, format: date-time }
         media: { $ref: '#/components/schemas/Media' }
+        reply_to: { type: integer, description: ID of the message this one replies to. }
         edited_at: { type: string, format: date-time, description: When the message was last edited. }
         reactions:
           type: array
@@ -590,6 +726,7 @@ components:
         url: { type: string, format: uri }
         peer: { type: string, description: 'As given when subscribing; `*` for all chats.' }
         peer_id: { type: integer, format: int64, description: Resolved user ID; absent for all chats. }
+        format: { type: string, enum: [native, echat] }
         secret: { type: string, description: 'Hex HMAC key; returned only by the create call.' }
         created_at: { type: string, format: date-time }
         delivered: { type: integer }
@@ -603,6 +740,7 @@ components:
         id: { type: string, format: uuid, description: Same for every subscriber of one event. }
         type: { type: string, enum: [message.new, message.edited, message.reaction, message.deleted] }
         subscription_id: { type: string, format: uuid }
+        client_message_id: { type: string, description: 'The ID the client gave the message when sending it through the e-chat API, if any.' }
         peer: { $ref: '#/components/schemas/User', description: 'The other side of the chat. Absent only for deletions the server could not trace.' }
         message: { $ref: '#/components/schemas/Message', description: 'message.new and message.edited; message.reaction when known.' }
         reaction:
@@ -630,3 +768,86 @@ components:
           text: look at this
           date: '2026-12-07T10:00:00Z'
           media: { type: photo }
+
+    EchatSendRequest:
+      type: object
+      required: [user, message, receiver]
+      properties:
+        user:
+          type: object
+          required: [number]
+          properties:
+            number: { type: string, description: 'Phone of the logged-in account; anything else answers `Invalid user number`.' }
+        message:
+          type: object
+          required: [text]
+          properties:
+            id: { type: string, description: Your own ID for the message. }
+            text: { type: string, maxLength: 4096 }
+            file_path: { type: string, description: Not supported yet. }
+            reply_to: { type: string, description: Telegram message ID to reply to. }
+        receiver:
+          type: object
+          description: At least one of id, username, phone.
+          properties:
+            id: { type: string, description: Telegram user ID. }
+            username: { type: string, description: With or without `@`. }
+            phone: { type: string }
+
+    EchatChangeRequest:
+      type: object
+      required: [user, message]
+      properties:
+        user:
+          type: object
+          required: [number]
+          properties:
+            number: { type: string }
+        message:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string }
+            text: { type: string, description: New text; Edit only. }
+
+    EchatResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [SUCCESS, ERROR] }
+        message_id: { type: string }
+        telegram_id: { type: string }
+        description: { type: string }
+
+    EchatIncoming:
+      type: object
+      properties:
+        direction: { type: string, enum: [incoming, outgoing] }
+        number: { type: string, description: This account's phone. }
+        sender:
+          type: object
+          description: The other side of the chat.
+          properties:
+            id: { type: string }
+            name: { type: string }
+            phone: { type: string }
+            username: { type: string, description: 'With `@`.' }
+        message:
+          type: object
+          properties:
+            id: { type: string, description: '`<peer>_<telegram_id>`; repeated for edits.' }
+            telegram_id: { type: string }
+            datetime: { type: string, description: 'UTC, `YYYY-MM-DD HH:MM:SS`.' }
+            text: { type: string }
+            type: { type: string, enum: [text, media] }
+            file_name: { type: string }
+            file_size: { type: string }
+            reply_to: { type: string }
+
+    EchatStatus:
+      type: object
+      properties:
+        message_id: { type: string, description: The ID the message was sent with. }
+        telegram_id: { type: string }
+        number: { type: string }
+        delivery_status: { type: string, enum: ['1'], description: '1 = delivered.' }

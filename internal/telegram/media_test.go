@@ -64,7 +64,7 @@ func TestServiceChatIsNotForwarded(t *testing.T) {
 
 	s := New(Config{AppID: 1, AppHash: "x", SessionPath: t.TempDir() + "/s.json"}, slog.New(slog.DiscardHandler))
 	t.Cleanup(s.hub.Close)
-	if _, err := s.Subscribe(context.Background(), srv.URL, "*"); err != nil {
+	if _, err := s.Subscribe(context.Background(), srv.URL, "*", ""); err != nil {
 		t.Fatal(err)
 	}
 	msg := func(from int64) *tg.UpdateNewMessage {

@@ -86,5 +86,13 @@ func setupTelegram(ctx context.Context, router *gin.Engine) <-chan struct{} {
 		}
 	}()
 	svc.RegisterRoutes(router, apiToken)
+
+	// An e-chat client (e.g. easy_crm_backend) gets its webhooks here.
+	if url := os.Getenv("TELEGRAM_ECHAT_WEBHOOK_URL"); url != "" {
+		if _, err := svc.Subscribe(ctx, url, "*", telegram.FormatEchat); err != nil {
+			log.Fatalf("TELEGRAM_ECHAT_WEBHOOK_URL: %v", err)
+		}
+		log.Printf("e-chat webhooks → %s", url)
+	}
 	return done
 }

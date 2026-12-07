@@ -41,6 +41,8 @@ func (s *Service) RegisterRoutes(r gin.IRouter, apiToken string) {
 	api.POST("/webhooks", s.createWebhook)
 	api.GET("/webhooks", s.listWebhooks)
 	api.DELETE("/webhooks/:id", s.deleteWebhook)
+
+	s.registerEchatRoutes(r, apiToken)
 }
 
 func (s *Service) requireToken(token string) gin.HandlerFunc {
@@ -277,14 +279,15 @@ func (s *Service) removeReaction(c *gin.Context) {
 
 func (s *Service) createWebhook(c *gin.Context) {
 	var body struct {
-		URL  string `json:"url" binding:"required,max=2048"`
-		Peer string `json:"peer" binding:"max=64"` // ID, @username, +phone; empty or "*" for all chats
+		URL    string `json:"url" binding:"required,max=2048"`
+		Peer   string `json:"peer" binding:"max=64"` // ID, @username, +phone; empty or "*" for all chats
+		Format string `json:"format" binding:"omitempty,oneof=native echat"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 		return
 	}
-	sub, err := s.Subscribe(c.Request.Context(), body.URL, body.Peer)
+	sub, err := s.Subscribe(c.Request.Context(), body.URL, body.Peer, body.Format)
 	if err != nil {
 		writeError(c, err)
 		return

@@ -48,6 +48,10 @@ type Event struct {
 	SubscriptionID string `json:"subscription_id"`
 	Peer           *User  `json:"peer,omitempty"` // the other side of the chat; absent for deletions of unknown messages
 
+	// ClientMessageID is the ID the API client gave the message when it sent
+	// it through this API (e-chat's message.id), if any.
+	ClientMessageID string `json:"client_message_id,omitempty"`
+
 	Message    *Message        `json:"message,omitempty"`     // message.new, message.edited, message.reaction (when known)
 	Reaction   *ReactionChange `json:"reaction,omitempty"`    // message.reaction
 	MessageIDs []int           `json:"message_ids,omitempty"` // message.deleted
@@ -60,6 +64,7 @@ type Subscription struct {
 	URL       string    `json:"url"`
 	Peer      string    `json:"peer,omitempty"` // as given by the subscriber
 	PeerID    int64     `json:"peer_id,omitempty"`
+	Format    string    `json:"format"`           // "native" or "echat"
 	Secret    string    `json:"secret,omitempty"` // returned only when created
 	CreatedAt time.Time `json:"created_at"`
 	Delivered uint64    `json:"delivered"`
@@ -67,8 +72,21 @@ type Subscription struct {
 	Dropped   uint64    `json:"dropped"` // queue was full
 }
 
+// Encoder turns an event into a webhook body; false skips the event for this
+// subscriber (its format has no such event).
+type Encoder func(Event) ([]byte, bool)
+
+// FormatNative is this API's own event JSON.
+const FormatNative = "native"
+
+func encodeNative(ev Event) ([]byte, bool) {
+	b, err := json.Marshal(ev)
+	return b, err == nil
+}
+
 type subscriber struct {
 	sub    Subscription
+	encode Encoder
 	events chan Event
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -113,8 +131,14 @@ func NewHub(log *slog.Logger) *Hub {
 	}
 }
 
-// Subscribe registers a webhook. peerID 0 means every private chat.
+// Subscribe registers a webhook with native events. peerID 0 means every
+// private chat.
 func (h *Hub) Subscribe(rawURL, peer string, peerID int64) (Subscription, error) {
+	return h.SubscribeFormat(rawURL, peer, peerID, FormatNative, encodeNative)
+}
+
+// SubscribeFormat registers a webhook whose bodies encode produces.
+func (h *Hub) SubscribeFormat(rawURL, peer string, peerID int64, format string, encode Encoder) (Subscription, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return Subscription{}, ErrInvalidWebhookURL
@@ -135,9 +159,10 @@ func (h *Hub) Subscribe(rawURL, peer string, peerID int64) (Subscription, error)
 	ctx, cancel := context.WithCancel(h.ctx)
 	s := &subscriber{
 		sub: Subscription{
-			ID: uuid.NewString(), URL: u.String(), Peer: peer, PeerID: peerID,
+			ID: uuid.NewString(), URL: u.String(), Peer: peer, PeerID: peerID, Format: format,
 			Secret: hex.EncodeToString(secret), CreatedAt: time.Now().UTC(),
 		},
+		encode: encode,
 		events: make(chan Event, queueSize),
 		cancel: cancel,
 		done:   make(chan struct{}),
@@ -213,7 +238,11 @@ func (h *Hub) run(ctx context.Context, s *subscriber) {
 		case <-ctx.Done():
 			return
 		case ev := <-s.events:
-			if err := h.deliver(ctx, s, ev); err != nil {
+			body, ok := s.encode(ev)
+			if !ok {
+				continue // not an event this subscriber's format carries
+			}
+			if err := h.deliver(ctx, s, ev.ID, body); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -231,14 +260,10 @@ type permanentError struct{ status int }
 
 func (e permanentError) Error() string { return "endpoint answered " + strconv.Itoa(e.status) }
 
-func (h *Hub) deliver(ctx context.Context, s *subscriber, ev Event) error {
-	body, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
+func (h *Hub) deliver(ctx context.Context, s *subscriber, eventID string, body []byte) error {
 	backoff := h.retryBase
 	for attempt := 1; ; attempt++ {
-		err := h.post(ctx, s, ev.ID, body)
+		err := h.post(ctx, s, eventID, body)
 		var perm permanentError
 		if err == nil || errors.As(err, &perm) || attempt == deliveryAttempts {
 			return err

@@ -6,6 +6,8 @@ package telegram
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,7 +20,6 @@ import (
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
 	"github.com/gotd/td/telegram/auth/qrlogin"
-	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/updates"
 	"github.com/gotd/td/telegram/updates/hook"
 	"github.com/gotd/td/tg"
@@ -97,6 +98,13 @@ type Service struct {
 	gaps *updates.Manager
 	msgs *msgCache // recent message ID → chat, for routing deletions
 
+	// clientMsgs maps the ID an API client gave a message when sending it
+	// (e-chat's message.id) to the Telegram message ID, for later edits and
+	// deletes. pendingSends maps a send's random_id to that client ID until
+	// Telegram reports the message ID.
+	clientMsgs   *lru[string, int]
+	pendingSends sync.Map // int64 → string
+
 	updMu   sync.Mutex
 	runCtx  context.Context // set by Run; updates live under it
 	stopUpd context.CancelFunc
@@ -115,16 +123,17 @@ func New(cfg Config, log *slog.Logger) *Service {
 	dispatcher := tg.NewUpdateDispatcher()
 	gaps := updates.New(updates.Config{Handler: dispatcher})
 	s := &Service{
-		cfg:       cfg,
-		log:       log,
-		loggedIn:  qrlogin.OnLoginToken(dispatcher),
-		ready:     make(chan struct{}),
-		state:     StateConnecting,
-		passwords: make(chan passwordAttempt),
-		peers:     make(map[int64]knownPeer),
-		hub:       NewHub(log),
-		gaps:      gaps,
-		msgs:      newMsgCache(msgCacheSize),
+		cfg:        cfg,
+		log:        log,
+		loggedIn:   qrlogin.OnLoginToken(dispatcher),
+		ready:      make(chan struct{}),
+		state:      StateConnecting,
+		passwords:  make(chan passwordAttempt),
+		peers:      make(map[int64]knownPeer),
+		hub:        NewHub(log),
+		gaps:       gaps,
+		msgs:       newMsgCache(msgCacheSize),
+		clientMsgs: newLRU[string, int](msgCacheSize),
 	}
 	dispatcher.OnNewMessage(s.onNewMessage)
 	dispatcher.OnEditMessage(s.onEditMessage)
@@ -132,10 +141,22 @@ func New(cfg Config, log *slog.Logger) *Service {
 	dispatcher.OnMessageReactions(s.onMessageReactions)
 	s.client = telegram.NewClient(cfg.AppID, cfg.AppHash, telegram.Options{
 		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
-		UpdateHandler:  gaps,
+		// linkSends runs before the manager, which hands updates to the
+		// dispatcher asynchronously, so a sent message's client ID is known
+		// by the time its new-message event is published.
+		UpdateHandler: telegram.UpdateHandlerFunc(func(ctx context.Context, u tg.UpdatesClass) error {
+			s.linkSends(u)
+			return gaps.Handle(ctx, u)
+		}),
 		// Feed updates returned by our own calls (sends, edits, reactions) to
 		// the manager too, and apply the pts of our own deletions.
-		Middlewares: []telegram.Middleware{hook.UpdateHook(gaps.Handle), hook.AffectedHook(gaps)},
+		Middlewares: []telegram.Middleware{
+			hook.UpdateHook(func(ctx context.Context, u tg.UpdatesClass) error {
+				s.linkSends(u)
+				return gaps.Handle(ctx, u)
+			}),
+			hook.AffectedHook(gaps),
+		},
 	})
 	return s
 }
@@ -366,6 +387,7 @@ type Message struct {
 	Date     time.Time `json:"date"`
 	Media    *Media    `json:"media,omitempty"`
 
+	ReplyTo   int        `json:"reply_to,omitempty"` // ID of the message this one replies to
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
 	Reactions []Reaction `json:"reactions,omitempty"`
 }
@@ -403,7 +425,13 @@ func (s *Service) newMessage(m *tg.Message, peerID int64) Message {
 	if r, ok := m.GetReactions(); ok {
 		out.Reactions = newReactions(r)
 	}
-	s.msgs.put(m.ID, msgInfo{peerID: peerID, content: contentHash(out), reactions: reactionsKey(out.Reactions)})
+	if h, ok := m.ReplyTo.(*tg.MessageReplyHeader); ok {
+		out.ReplyTo = h.ReplyToMsgID
+	}
+	s.msgs.update(m.ID, func(i msgInfo) msgInfo {
+		i.peerID, i.content, i.reactions = peerID, contentHash(out), reactionsKey(out.Reactions)
+		return i
+	})
 	s.mu.Lock()
 	var selfID int64
 	if s.self != nil {
@@ -504,9 +532,20 @@ func (s *Service) History(ctx context.Context, peer string, limit, beforeID int)
 	return out, nil
 }
 
+// SendOptions are the optional parts of a send.
+type SendOptions struct {
+	ReplyTo  int    // Telegram message ID to reply to
+	ClientID string // the caller's own ID for the message, echoed in events
+}
+
 // Send sends a text message and returns the new message ID when Telegram
 // reports it (0 otherwise).
 func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
+	return s.SendWith(ctx, peer, text, SendOptions{})
+}
+
+// SendWith is Send with options.
+func (s *Service) SendWith(ctx context.Context, peer, text string, opt SendOptions) (int, error) {
 	if err := s.authorized(); err != nil {
 		return 0, err
 	}
@@ -514,13 +553,27 @@ func (s *Service) Send(ctx context.Context, peer, text string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	upd, err := message.NewSender(s.client.API()).To(input).Text(ctx, text)
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return 0, err
+	}
+	req := &tg.MessagesSendMessageRequest{Peer: input, Message: text, RandomID: int64(binary.LittleEndian.Uint64(rnd[:]))}
+	if opt.ReplyTo > 0 {
+		req.SetReplyTo(&tg.InputReplyToMessage{ReplyToMsgID: opt.ReplyTo})
+	}
+	if opt.ClientID != "" {
+		// linkSends links the client ID to the message as soon as Telegram
+		// reports its ID, before the new-message event is published.
+		s.pendingSends.Store(req.RandomID, opt.ClientID)
+		defer s.pendingSends.Delete(req.RandomID) // no-op once linked
+	}
+	upd, err := s.client.API().MessagesSendMessage(ctx, req)
 	if err != nil {
 		return 0, fmt.Errorf("send message: %w", err)
 	}
 	switch u := upd.(type) {
 	case *tg.UpdateShortSentMessage:
-		s.publishSent(userID, u, text)
+		s.publishSent(userID, u, text, opt)
 		return u.ID, nil
 	case *tg.Updates:
 		for _, x := range u.Updates {

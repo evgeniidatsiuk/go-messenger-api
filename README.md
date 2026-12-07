@@ -127,6 +127,40 @@ curl -H "Authorization: Bearer $TELEGRAM_API_TOKEN" \
      localhost:8080/telegram/webhooks
 ```
 
+### e-chat compatibility
+
+The Telegram part of the [e-chat](https://e-chat.tech) API is served under
+`/echat/telegram/api`, so a client built for e-chat (easy_crm_backend) switches
+by changing its base URL. No storage is added; see the limits below.
+
+| e-chat | Here |
+|---|---|
+| `https://telegram.e-chat.tech/api/SendMessage.php` | `{server}/echat/telegram/api/SendMessage.php` (also `EditMessage.php`, `DeleteMessage.php`) |
+| `Api: <e-chat key>` header | `Api: <TELEGRAM_API_TOKEN>` |
+| `user.number` | must be the logged-in account's phone |
+| webhooks set up in e-chat's dashboard | `TELEGRAM_ECHAT_WEBHOOK_URL=https://<crm>/webhooks/telegram`, or `POST /telegram/webhooks` with `"format": "echat"` |
+
+What it does:
+
+- Responses are e-chat's `{"status": "SUCCESS"|"ERROR", "description": ...}` with
+  e-chat's error wording (`User does not exist`, `Too many requests. try again
+  later`, …), which e-chat clients use to choose between retry and fallback.
+- A message sent with `message.id` is answered by an `OutgoingMessageStatus`
+  webhook carrying that ID, not echoed back. Resending the same ID does not send
+  twice. Edit and Delete accept that ID.
+- Incoming messages, and messages sent from your phone (`direction: outgoing`),
+  arrive as e-chat `IncomingMessage` webhooks with `message.id` =
+  `<peer>_<telegram_id>`; an edit repeats the same ID.
+
+Limits:
+
+- `file_path` (sending files) is not supported yet and answers `ERROR`; incoming
+  media arrive as `type: media` with file name and size but no download URL.
+- The link from your message IDs to Telegram's is kept in memory (last 10,000):
+  after a restart, edits and deletes of earlier messages answer `Message not found`.
+- Edits made on the phone to messages sent through the API are not forwarded.
+- Reactions and deletions are not sent: e-chat has no such webhooks.
+
 ### Messenger roadmap
 
 Done so far:
@@ -135,6 +169,21 @@ Done so far:
 - [x] Receive messages in real time: gotd updates manager → `UpdateNewMessage` → in-memory pub/sub hub
 - [x] Webhooks: subscribe a URL to one peer or all chats; HMAC-signed deliveries, retries with backoff, per-subscriber queue so a slow endpoint cannot block others
 - [x] Media metadata on messages; the Telegram service chat (login codes) is never exposed
+
+- [x] e-chat compatible Telegram API and webhooks (see above)
+
+Next, before easy_crm_backend switches from e-chat:
+
+- [ ] easy_crm_backend: read the Telegram base URL from an env variable instead of the hardcoded `https://telegram.e-chat.tech/api`
+- [ ] Test on staging against easy_crm_backend, with a real customer conversation:
+  - [ ] send from the CRM → delivered status, no duplicate message, retry does not double-send
+  - [ ] edit and delete from the CRM
+  - [ ] incoming message, reply (`reply_to`), and an edit from the customer
+  - [ ] message sent from the phone shows up as a manager message
+  - [ ] error fallback: unknown user, wrong key, attachment → expected CRM retry/fallback
+  - [ ] compare one real e-chat webhook with ours (especially `sender.id`) so existing customers still match
+- [ ] Sending files (`file_path`) and incoming media download URLs
+- [ ] Keep the CRM-ID → Telegram-ID link across restarts, or accept the limit
 
 What comes next (scoped tokens, SSE, WhatsApp, …) is in the roadmap below.
 

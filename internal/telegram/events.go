@@ -128,7 +128,7 @@ func (s *Service) onEditMessage(_ context.Context, e tg.Entities, u *tg.UpdateEd
 
 	peer := s.knownUser(peerID)
 	if edited {
-		s.hub.Publish(peerID, Event{Type: EventMessageEdited, Peer: peer, Message: &msg})
+		s.hub.Publish(peerID, Event{Type: EventMessageEdited, Peer: peer, Message: &msg, ClientMessageID: prev.clientID})
 	}
 	if reacted {
 		s.hub.Publish(peerID, Event{Type: EventMessageReaction, Peer: peer, Message: &msg,
